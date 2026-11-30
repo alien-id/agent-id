@@ -1,5 +1,25 @@
 # @alien-id/agent-id-vault
 
+## 7.15.0
+
+### Minor Changes
+
+- [#181](https://github.com/alien-id/agent-id/pull/181) [`a890d06`](https://github.com/alien-id/agent-id/commit/a890d06443d02363491b62c8d03a869ce01227c0) Thanks [@atemerev](https://github.com/atemerev)! - An in-vault EVM wallet signs EIP-712 typed data, for the domains its record lists and no other. `evm.mjs` gains `hashTypedData` / `signTypedData` (strict: an undeclared field, a missing value or a number out of range is refused, not encoded) and the rule matcher. A struct's name may be namespaced, identifiers joined by colons, as Hyperliquid signs its user actions (`HyperliquidTransaction:ApproveAgent`); a field's name stays a plain identifier. A wallet record takes a `typedDataAllowlist` of `{primaryType, domain}` rules that match the whole domain; it is default-deny, so a key signs no typed data unless told to, and never a token permit by accident. `vault generate --type evm-keypair --typed-data-allowlist '<JSON>'` sets the rules at birth, `vault set-typed-data --name N --rules '<JSON>' | --clear` replaces them (adding a rule asks the owner on the secure prompt, removing one does not), and `vault list` shows every signing rule a wallet carries. `vault wallet-sign --name N --transaction | --typed-data` answers one signature for a process that holds the vault and broadcasts on its own, under the same rules; the key is never printed. The proxy answers `eth_signTypedData_v4` and `eth_accounts` itself, and refuses `personal_sign`, `eth_sign` and the older typed-data versions instead of forwarding them.
+
+- [#181](https://github.com/alien-id/agent-id/pull/181) [`a890d06`](https://github.com/alien-id/agent-id/commit/a890d06443d02363491b62c8d03a869ce01227c0) Thanks [@atemerev](https://github.com/atemerev)! - An in-vault EVM wallet carries two settings that only its owner writes: `withdrawalAllowlist`, the accounts its funds may leave to, and `dailySpendLimitUsd`, the most it may trade in 24 hours. `vault set-withdrawal --name N` and `vault set-daily-limit --name N` raise the secure prompt, where the owner types the address (with a name for it) or the figure; no flag carries either in, so an agent can ask for the card and can take an entry away (`--remove <address|label>`, `--clear`) and cannot add one. An address in mixed case must pass its EIP-55 checksum and is kept in that form; the wallet's own address and the zero address are refused. A third setting, `refundAddresses`, holds one address per foreign chain for funds the owner sends in through a swap that then fails: `vault set-refund --name N --chain CODE` has the owner type it, `--remove CODE` and `--clear` take it away. `vault list` shows all three settings. The vault keeps them and does not enforce them: the process that carries out trades reads them and holds itself to them.
+
+- [#182](https://github.com/alien-id/agent-id/pull/182) [`797501f`](https://github.com/alien-id/agent-id/commit/797501f475b402a42f40a6c556c20c98939ffbbc) Thanks [@stelchankad](https://github.com/stelchankad)! - `vault add` takes `--if-absent` and `--expect-kind <kind>`. An add is an upsert by name, so a caller
+  that stores what the owner just typed could swap an unrelated record for it. `--if-absent` refuses a
+  name that is taken. `--expect-kind` refuses a name taken by anything but a personal record of that
+  kind, which is how a caller says it replaces that very record; it takes one of the personal kinds,
+  and the record being added must be `--type personal --kind` that kind. Either refusal stores
+  nothing, and where the vault unlocks without asking the owner, it comes before the form is raised.
+
+### Patch Changes
+
+- Updated dependencies [[`a890d06`](https://github.com/alien-id/agent-id/commit/a890d06443d02363491b62c8d03a869ce01227c0)]:
+  - @alien-id/agent-id-core@7.8.0
+
 ## 7.14.0
 
 ### Minor Changes

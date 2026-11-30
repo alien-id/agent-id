@@ -1,5 +1,11 @@
 # @alien-id/agent-id-core
 
+## 7.8.0
+
+### Minor Changes
+
+- [#181](https://github.com/alien-id/agent-id/pull/181) [`a890d06`](https://github.com/alien-id/agent-id/commit/a890d06443d02363491b62c8d03a869ce01227c0) Thanks [@atemerev](https://github.com/atemerev)! - An in-vault EVM wallet signs EIP-712 typed data, for the domains its record lists and no other. `evm.mjs` gains `hashTypedData` / `signTypedData` (strict: an undeclared field, a missing value or a number out of range is refused, not encoded) and the rule matcher. A struct's name may be namespaced, identifiers joined by colons, as Hyperliquid signs its user actions (`HyperliquidTransaction:ApproveAgent`); a field's name stays a plain identifier. A wallet record takes a `typedDataAllowlist` of `{primaryType, domain}` rules that match the whole domain; it is default-deny, so a key signs no typed data unless told to, and never a token permit by accident. `vault generate --type evm-keypair --typed-data-allowlist '<JSON>'` sets the rules at birth, `vault set-typed-data --name N --rules '<JSON>' | --clear` replaces them (adding a rule asks the owner on the secure prompt, removing one does not), and `vault list` shows every signing rule a wallet carries. `vault wallet-sign --name N --transaction | --typed-data` answers one signature for a process that holds the vault and broadcasts on its own, under the same rules; the key is never printed. The proxy answers `eth_signTypedData_v4` and `eth_accounts` itself, and refuses `personal_sign`, `eth_sign` and the older typed-data versions instead of forwarding them.
+
 ## 7.7.0
 
 ### Minor Changes
