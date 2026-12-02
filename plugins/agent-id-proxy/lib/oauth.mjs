@@ -15,14 +15,16 @@ import http from "node:http";
 import https from "node:https";
 
 export class OAuthError extends Error {
-  constructor(message, { oauthError = null, status = null, refusal = null } = {}) {
+  constructor(message, { oauthError = null, status = null, refusals = null, publicCode = null } = {}) {
     super(message);
     this.name = "OAuthError";
     this.oauthError = oauthError; // RFC 6749 §5.2 error code, e.g. "invalid_grant"
     this.status = status; // HTTP status from the token endpoint, if any
-    // The endpoint's refusal text, bounded; read by isDeadRefreshToken only,
-    // never put in a message, since a refusal body can echo the token.
-    this.refusal = refusal;
+    // The endpoint's refusal fields, each bounded and redacted; read by
+    // isDeadRefreshToken only.
+    this.refusals = refusals;
+    // `oauthError` when it is safe to show: redacted and shaped like a code.
+    this.publicCode = publicCode;
   }
 }
 
@@ -84,19 +86,21 @@ const DEAD_REFRESH_TOKEN = [
 ];
 
 const REFUSAL_MAX = 500;
+const DETAIL_MAX = 200;
+const CODE_SHAPE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /**
  * Whether a refresh failure means the refresh token itself is dead, so only
- * a re-mint helps: `invalid_grant`, or a 400/401 whose code or refusal text
- * names the refresh token dead.
+ * a re-mint helps: `invalid_grant`, or a 400/401 whose code or one refusal
+ * field on its own names the refresh token dead.
  */
 export function isDeadRefreshToken(err) {
   if (!(err instanceof OAuthError)) return false;
   if (err.oauthError === "invalid_grant") return true;
   if (NOT_A_DEAD_TOKEN.has(err.oauthError)) return false;
   if (err.status !== 400 && err.status !== 401) return false;
-  const text = `${err.oauthError || ""} ${err.refusal ?? err.message}`;
-  return DEAD_REFRESH_TOKEN.some((re) => re.test(text));
+  const fields = [err.oauthError, ...(err.refusals ?? [err.message])];
+  return fields.some((field) => field && DEAD_REFRESH_TOKEN.some((re) => re.test(field)));
 }
 
 /**
@@ -134,15 +138,28 @@ export async function refreshAccessToken({
   }
 
   if (status < 200 || status >= 300 || (parsed && parsed.error)) {
+    // A refusal can echo what was sent; nothing of it leaves unredacted.
+    const secrets = [refreshToken, clientSecret].filter(Boolean);
+    const redact = (v) => secrets.reduce((out, secret) => out.split(secret).join("[redacted]"), v);
     const text = (v) => (typeof v === "string" && v ? v : null);
     const oauthError = text(parsed?.error);
-    const detail = text(parsed?.error_description) || oauthError || `HTTP ${status}`;
-    const refusal = (
+    const fields =
       parsed && typeof parsed === "object"
-        ? [oauthError, text(parsed.error_description), text(parsed.message)].filter(Boolean).join(" ")
-        : body || ""
-    ).slice(0, REFUSAL_MAX);
-    throw new OAuthError(`Token refresh failed: ${detail}`, { oauthError, status, refusal });
+        ? [oauthError, text(parsed.error_description), text(parsed.message)]
+        : [text(body)];
+    const refusals = fields.filter(Boolean).map((v) => redact(v).slice(0, REFUSAL_MAX));
+    const code = oauthError && redact(oauthError);
+    const publicCode = code && CODE_SHAPE.test(code) ? code : null;
+    const detail = redact(text(parsed?.error_description) || oauthError || `HTTP ${status}`).slice(
+      0,
+      DETAIL_MAX,
+    );
+    throw new OAuthError(`Token refresh failed: ${detail}`, {
+      oauthError,
+      status,
+      refusals,
+      publicCode,
+    });
   }
 
   if (!parsed || typeof parsed.access_token !== "string") {

@@ -702,7 +702,7 @@ export function createProxy({
           const isAuth = isDeadRefreshToken(err);
           const e = new Error(
             isAuth
-              ? `oauth2 credential '${cred.name}' refresh token rejected (${err.oauthError || `HTTP ${err.status}`}) — re-mint it`
+              ? `oauth2 credential '${cred.name}' refresh token rejected (${err.publicCode || `HTTP ${err.status}`}) — re-mint it`
               : `oauth2 credential '${cred.name}' refresh failed: ${err.message}`,
           );
           e.code = isAuth ? "oauth_refresh_token_invalid" : "oauth_refresh_failed";
