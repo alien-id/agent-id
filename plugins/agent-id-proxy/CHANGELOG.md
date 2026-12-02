@@ -58,7 +58,8 @@ publishes it and cannot generate this file. Notable changes are recorded here by
   (`invalid_refresh_token`, "Refresh token not found"); a nested `error`
   object's `code` and `message` are read as well. `invalid_client`, `invalid_request`, `invalid_scope`,
   `unauthorized_client`, `unsupported_grant_type` and 5xx answers stay 502
-  `oauth_refresh_failed`.
+  `oauth_refresh_failed`. A 2xx whose body carries an `error`
+  (`{"ok":false,"error":"invalid_refresh_token"}`) is read like a 400.
 - A refresh failure never echoes the refresh token or client secret back:
   both, raw and form-encoded, are redacted from the provider's refusal before any of it reaches the
   answer, the detail is capped at 200 characters, and the provider's code is

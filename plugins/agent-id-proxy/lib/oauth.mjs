@@ -92,13 +92,15 @@ const CODE_SHAPE = /^[A-Za-z0-9_.-]{1,64}$/;
 /**
  * Whether a refresh failure means the refresh token itself is dead, so only
  * a re-mint helps: `invalid_grant`, or a 400/401 whose code or one refusal
- * field on its own names the refresh token dead.
+ * field on its own names the refresh token dead. A 2xx whose body carries an
+ * `error` counts as a 400: some token endpoints refuse that way.
  */
 export function isDeadRefreshToken(err) {
   if (!(err instanceof OAuthError)) return false;
   if (err.oauthError === "invalid_grant") return true;
   if (NOT_A_DEAD_TOKEN.has(err.oauthError)) return false;
-  if (err.status !== 400 && err.status !== 401) return false;
+  const refused = err.status === 400 || err.status === 401 || (err.status >= 200 && err.status < 300);
+  if (!refused) return false;
   const fields = [err.oauthError, ...(err.refusals ?? [err.message])];
   return fields.some((field) => field && DEAD_REFRESH_TOKEN.some((re) => re.test(field)));
 }

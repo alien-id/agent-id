@@ -187,6 +187,10 @@ describe("oauth.refreshAccessToken (unit)", () => {
       ["no longer valid", { status: 400, refusals: ["The refresh token is no longer valid"] }, true],
       ["already used", { status: 400, refusals: ["Refresh token has already been used"] }, true],
       ["does not exist", { status: 400, refusals: ["refresh token does not exist"] }, true],
+      ["2xx with a dead-token code", { oauthError: "invalid_refresh_token", status: 200 }, true],
+      ["2xx with invalid_client", { oauthError: "invalid_client", status: 200, refusals: ["Invalid refresh token"] }, false],
+      ["2xx with another error", { oauthError: "ratelimited", status: 200 }, false],
+      ["3xx", { status: 302, refusals: ["Invalid refresh token"] }, false],
     ];
     for (const [name, opts, dead] of cases) {
       assert.equal(isDeadRefreshToken(new OAuthError("Token refresh failed", opts)), dead, name);
@@ -297,6 +301,8 @@ describe("oauth2 credential through the proxy", () => {
     ["split across fields", 400, "application/json", '{"error":"invalid","message":"Refresh token is required"}', 502],
     ["nested error object", 400, "application/json", '{"error":{"code":"x","message":"Refresh token is no longer valid"}}', 401],
     ["token echoed in a dead refusal", 400, "application/json", (rt) => JSON.stringify({ error: rt, error_description: `Invalid refresh token ${rt}` }), 401],
+    ["200 with ok:false and a dead-token code", 200, "application/json", '{"ok":false,"error":"invalid_refresh_token"}', 401],
+    ["200 with ok:false and another error", 200, "application/json", '{"ok":false,"error":"ratelimited"}', 502],
     ["token echoed in a fault", 400, "application/json", (rt) => JSON.stringify({ error: "server_error", error_description: `no grant for ${rt}` }), 502],
   ];
   for (const [name, status, type, body, want] of refusals) {
