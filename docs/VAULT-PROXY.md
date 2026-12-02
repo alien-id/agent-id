@@ -196,8 +196,10 @@ credentials and token endpoint needed to mint short-lived access tokens. On each
 request the proxy serves a cached access token, or — when it is missing or within
 60 s of expiry — POSTs `grant_type=refresh_token` to `tokenEndpoint` (RFC 6749
 §6), caches the result, and injects it as a bearer. Concurrent requests for the
-same credential share one in-flight refresh. A rotated refresh token is written
-back to the vault. `invalid_grant` (refresh token revoked/expired) surfaces as
+same credential share one in-flight refresh, and one token request takes at most
+30 s. A rotated refresh token is written back to the record that held the token it
+replaced, whatever that record is called by then, and never over a newer grant.
+`invalid_grant` (refresh token revoked/expired) surfaces as
 `401 oauth_refresh_token_invalid` — re-mint the token; any other token-endpoint
 failure is `502 oauth_refresh_failed`. The agent sees none of this — only the
 credential name in its URL. `tokenEndpoint` must be `https` (loopback allowed for
@@ -404,12 +406,12 @@ An unattended proxy — a supervisor spawning one daemon per principal, vault au
 - **A credential written after start.** A `credential_not_found` triggers one vault re-read and one retry of the same lookup, so a credential another process added to `vault.enc` (e.g. `agent-id-vault add` after an out-of-band OAuth flow) is picked up on next use. Concurrent misses share a single re-read.
 - **Its own idle lock, with `--no-control`.** The next request — or CONNECT tunnel — re-opens instead of answering `401 vault_locked`. With the control plane on, a request parks for an owner approval exactly as before and a tunnel (which has nowhere to park) is refused: self-reopen never replaces a consent/approval flow, on either entrance. Note the corollary: with the control plane on and **no** approver slot in the vault (nothing paired, no owner-approval slot), a locked proxy answers `401 no_unlock_method` and stays locked — self-reopen is not consulted there. Pair a device, or run that proxy with `--no-control`.
 
-**Every write to `vault.enc` goes through a re-read handle.** `save()` re-encrypts the proxy's whole in-memory payload, so writing from the handle opened at start would erase everything another process added since — including a vault-generated wallet key that exists nowhere else. Both writers therefore re-read first, and **refuse to write when the vault cannot be re-read**:
+**Every write to `vault.enc` holds the vault lock and goes through a handle re-read under it.** `save()` re-encrypts the whole in-memory payload, so a write from a handle that is behind would erase everything another process added since — including a vault-generated wallet key that exists nowhere else. The lock is `vault.enc.lock`, taken by the CLI and the proxy alike around read, change and save. It names its holder by pid and start time, so one left by a killed process is taken over; a writer waits up to 10 s for a live holder and then fails with `VAULT_BUSY`. All writers must see each other's pids, so they belong in one pid namespace. A proxy that cannot re-read the vault **refuses to write once another process has written it**:
 
-- a **rotated OAuth refresh token** is applied to the freshly read handle; when there is no reopen (a human-unlocked proxy) the rotation is kept in the process's token cache — the request still succeeds — and the skip is recorded in the access log (`oauth_rotate_persist_skipped`, or `oauth_rotate_persist_failed` when the save itself failed). Losing a rotated token is recoverable; destroying another writer's credential is not.
+- a **rotated OAuth refresh token** is applied to the freshly read handle; when it cannot be written it is kept in memory — the request still succeeds — and the skip is recorded in the access log (`oauth_rotate_persist_skipped`, or `oauth_rotate_persist_failed` when the save itself failed). The next rotation, a `reload` and `stop` each try again. Losing a rotated token is recoverable; destroying another writer's credential is not.
 - **pairing** (`POST /register`) adds the mobile slot to the freshly read handle, and answers `409 {error: "vault_reread_unavailable"}` when it cannot re-read. Pair again after restarting the proxy with the agent-key unlock.
 
-The replaced handle is locked — its master key and decrypted records are zeroed — so a reopen never leaves a second decrypted copy of the vault in the heap. Its cached OAuth **refresh** tokens are dropped with it, so a credential the owner re-authorized out of band wins with its new token; still-valid **access** tokens are kept (they were minted by the authorization server, not read from the vault), so a reopen costs no extra token-endpoint round trips.
+The replaced handle is locked — its master key and decrypted records are zeroed — so a reopen never leaves a second decrypted copy of the vault in the heap. A credential the owner re-authorized out of band wins with its new token; still-valid **access** tokens are kept (they were minted by the authorization server, not read from the vault), so a reopen costs no extra token-endpoint round trips.
 
 ---
 

@@ -248,11 +248,12 @@ node CLI status
 node CLI stop
 ```
 
-`stop` sends SIGTERM and then waits (polling, up to `--timeout`, default 5000ms) for the
+`stop` sends SIGTERM and then waits (polling, up to `--timeout`, default 50000ms) for the
 process to actually exit, force-killing with SIGKILL if it hasn't by the deadline, before
 clearing the state file and returning — so a supervisor that restarts the proxy back to
 back never sees `start` refuse with "Proxy already running" against a daemon that is
-still mid-shutdown.
+still mid-shutdown. On SIGTERM the proxy finishes the OAuth refreshes in flight and writes
+their rotated refresh tokens before it wipes the vault; a SIGKILL in between loses them.
 
 ### Reload instead of restarting
 
@@ -265,7 +266,20 @@ removed by another process, a rotated client secret — prefer `reload` over `st
 the daemon re-reads both in place, so the pid and the port stay exactly as they were and
 nothing that already points at the port has to be told about a new one. It answers once the
 daemon reports the outcome (`purged` says how many cached tokens and grants the change
-invalidated), and a credential removed on disk stops being usable the moment it returns.
+invalidated), and a credential removed or renamed on disk stops being usable under its old
+name the moment it returns.
+
+Before it answers, `reload` waits for the OAuth refreshes in flight (up to 25 s) and writes
+every rotated refresh token, also one an earlier write failed on:
+
+```json
+{ "ok": true, "reloaded": true, "unpersisted": [], "inFlight": [] }
+```
+
+`unpersisted` names the credentials whose newest refresh token is not on disk and `inFlight`
+the ones still being refreshed, both by the name they were refreshed under. With a
+credential in neither list, `agent-id-vault show` reads its newest token. `--timeout`
+defaults to 40000ms.
 
 It only works for a proxy that can unseal its vault on its own (the agent-key path).
 `status` reports that as `reloadable`; when it is false, `reload` refuses without signalling

@@ -59,6 +59,10 @@ import { buildPairingPayload, pickReachableHost } from "../lib/pairing.mjs";
 import { normalizeFingerprint } from "../lib/control-tls.mjs";
 import { isZombie, proxyPidLooksAlive } from "../lib/pid.mjs";
 
+const SHUTDOWN_DEADLINE_MS = 45_000;
+const STOP_TIMEOUT_MS = 50_000;
+const RELOAD_TIMEOUT_MS = 40_000;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Parse a duration string. Accepts "12h", "30m", "90s", "never" / "0", or a
@@ -581,6 +585,7 @@ async function cmdStart(flags) {
   };
   let reloadSeq = 0;
   let reloadedAt = null;
+  let lastReload = null;
   await writeProxyState(paths, {
     ...proxyStateBase,
     reloadSeq,
@@ -651,6 +656,7 @@ async function cmdStart(flags) {
     if (process.stdin && process.stdin.unref) process.stdin.unref();
   }
 
+  let stateWrites = Promise.resolve();
   let shuttingDown = false;
   const shutdown = async (signal) => {
     if (shuttingDown) return;
@@ -658,7 +664,7 @@ async function cmdStart(flags) {
     const deadline = setTimeout(() => {
       stderr("shutdown deadline hit; exiting");
       process.exit(0);
-    }, 5000);
+    }, SHUTDOWN_DEADLINE_MS);
     deadline.unref?.();
     stderr(`Received ${signal}, shutting down…`);
     approver?.stop();
@@ -680,19 +686,21 @@ async function cmdStart(flags) {
     stderr("Received SIGHUP, reloading…");
     (async () => {
       const result = await proxy.reload({ reason: "sighup" });
+      if (lastReload && result.startedAt < lastReload.startedAt) return;
       reloadSeq += 1;
       if (result.ok) reloadedAt = result.reloadedAt;
-      await writeProxyState(paths, {
-        ...proxyStateBase,
-        reloadSeq,
-        reloadedAt,
-        lastReload: {
-          ok: !!result.ok,
-          error: result.error ?? null,
-          purged: result.purged ?? null,
-          at: Date.now(),
-        },
-      });
+      lastReload = {
+        ok: !!result.ok,
+        error: result.error ?? null,
+        purged: result.purged ?? null,
+        unpersisted: result.unpersisted ?? [],
+        inFlight: result.inFlight ?? [],
+        startedAt: result.startedAt,
+        at: Date.now(),
+      };
+      const written = { ...proxyStateBase, reloadSeq, reloadedAt, lastReload };
+      stateWrites = stateWrites.then(() => writeProxyState(paths, written));
+      await stateWrites;
       stderr(
         result.ok
           ? `Reload ok: ${result.credentials} credentials, purged ${result.purged.tokens} ` +
@@ -757,7 +765,8 @@ async function cmdReload(flags) {
   }
 
   const seqBefore = state.reloadSeq ?? 0;
-  const timeoutMs = flags.timeout != null ? Number(flags.timeout) : 5000;
+  const timeoutMs = flags.timeout != null ? Number(flags.timeout) : RELOAD_TIMEOUT_MS;
+  const signalledAt = Date.now();
   try {
     process.kill(pid, "SIGHUP");
   } catch (err) {
@@ -780,8 +789,8 @@ async function cmdReload(flags) {
       // the old one is being unlinked — poll again rather than give up.
       current = null;
     }
-    if (current && (current.reloadSeq ?? 0) > seqBefore) {
-      const lastReload = current.lastReload || {};
+    const lastReload = current?.lastReload || {};
+    if (current && (current.reloadSeq ?? 0) > seqBefore && !(lastReload.startedAt < signalledAt)) {
       const ok = !!lastReload.ok;
       outputJson({
         ok,
@@ -790,6 +799,8 @@ async function cmdReload(flags) {
         port,
         reloadedAt: current.reloadedAt ?? null,
         purged: lastReload.purged ?? null,
+        unpersisted: lastReload.unpersisted ?? [],
+        inFlight: lastReload.inFlight ?? [],
         error: lastReload.error ?? undefined,
       });
       if (!ok) process.exitCode = 1;
@@ -833,7 +844,7 @@ async function cmdStop(flags) {
     return;
   }
   const { pid } = state;
-  const timeoutMs = flags.timeout != null ? Number(flags.timeout) : 5000;
+  const timeoutMs = flags.timeout != null ? Number(flags.timeout) : STOP_TIMEOUT_MS;
 
   try {
     process.kill(pid, "SIGTERM");
@@ -965,11 +976,15 @@ function printHelp() {
       "                          (platform-managed connectors; env: AGENT_ID_OAUTH_SECRETS_FILE)",
       "  pair [--control-host H]   show a QR for a phone to scan (control URL + token)",
       "  status",
-      "  stop [--timeout N]   SIGTERM, wait up to N ms (default 5000) for it to exit,",
-      "        then SIGKILL and wait up to 1000ms more",
-      "  reload [--timeout N]   SIGHUP the running proxy and wait for it to re-read",
-      "        the vault and secrets file (same pid, same port; needs a vault the",
-      "        proxy can unseal on its own — see `reloadable` in `status`)",
+      "  stop [--timeout N]   SIGTERM, wait up to N ms (default 50000) for it to exit,",
+      "        then SIGKILL and wait up to 1000ms more. The proxy finishes the oauth2",
+      "        refreshes in flight first; a SIGKILL during one loses a rotated token.",
+      "  reload [--timeout N]   SIGHUP the running proxy and wait (default 40000 ms) for",
+      "        it to re-read the vault and secrets file (same pid, same port; needs a",
+      "        vault the proxy can unseal on its own — see `reloadable` in `status`),",
+      "        finish the oauth2 refreshes in flight (up to 25 s) and write every",
+      "        rotated refresh token. `unpersisted` names the credentials whose newest",
+      "        token is not on disk, `inFlight` the ones still being refreshed.",
       "  autounlock [--off] [--idle-timeout T]   opt in/out of the SessionStart hook",
       "        that pops the unlock form once per session (needs a passphrase/dev vault)",
       "",

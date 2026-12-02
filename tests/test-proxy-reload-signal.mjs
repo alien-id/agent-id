@@ -560,6 +560,7 @@ describe("reload: a refresh in flight across it is not cached", () => {
       stateDir,
       logPath,
       reopenVault: async () => openVault({ stateDir, passphrase: "p" }),
+      reloadDrainMs: 100,
     });
     const addr = await proxy.listen();
     proxyPort = addr.port;

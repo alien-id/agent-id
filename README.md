@@ -518,6 +518,7 @@ See [docs/VAULT-PROXY.md](docs/VAULT-PROXY.md) for the format + threat model. Fu
 | `show --name N` | Retrieve plaintext. Prefer the proxy for runtime use — `show` is for manual export. |
 | `list` | List metadata + slots (no plaintext). |
 | `remove --name N` | Delete a record. |
+| `rename --name N --to M` | Give a record another name; everything else stays. Refuses a name that is taken. |
 | `exec --env VAR=cred.field [--file VAR=cred.field] … -- <cmd>` | Run `<cmd>` with credential fields injected. `--env` → the child's environment; `--file` → a temp `0600` file (`VAR`=its path, shredded on exit) for tools needing a key *file* (`ssh -i`, RSA PEMs). Secret never touches argv or stdout; inherited stdio keeps interactive TTYs. |
 | `rekey add-passkey [--device-label NAME]` | Append a passkey slot (Touch ID / Face ID / security key). |
 | `rekey add-passphrase [--new-passphrase-file F]` | Append a passphrase slot. |
@@ -535,8 +536,8 @@ See [docs/VAULT-PROXY.md](docs/VAULT-PROXY.md) for the URL-rewrite request flow 
 | --- | --- |
 | `start [--port N] [--host H] [--passphrase-file F \| --passphrase-env V] [--no-agent-key] [--idle-timeout 12h\|30m\|never]` | Unlock the vault and listen on localhost. Default port 48771, default idle-lock 12h. Foreground (Ctrl-C exits). |
 | `status` | JSON: running, pid, port, uptime, configured idleTimeout. |
-| `stop [--timeout N]` | SIGTERM the running proxy and wait for it to exit (up to 5 s, then SIGKILL); clears the state file. |
-| `reload [--timeout N]` | SIGHUP the running proxy and wait (up to 5 s) for it to re-read the vault and the `--oauth-secrets-file`, keeping its pid and port. |
+| `stop [--timeout N]` | SIGTERM the running proxy and wait for it to exit (up to 50 s, then SIGKILL); clears the state file. The proxy finishes the OAuth refreshes in flight and writes their rotated tokens first. |
+| `reload [--timeout N]` | SIGHUP the running proxy and wait (up to 40 s) for it to re-read the vault and the `--oauth-secrets-file`, keeping its pid and port, to finish the OAuth refreshes in flight (up to 25 s) and to write every rotated refresh token. The answer names what is left: `unpersisted` and `inFlight`. |
 
 `start` records whether the running proxy can do that at all (`reloadable` in `status` and in the state file): only a vault the proxy can unseal on its own — the agent-key path — can be re-read without a human, and `reload` refuses a daemon that cannot instead of signalling it.
 

@@ -14,6 +14,8 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 
+const TOKEN_TIMEOUT_MS = 30 * 1000;
+
 export class OAuthError extends Error {
   constructor(message, { oauthError = null, status = null } = {}) {
     super(message);
@@ -26,7 +28,7 @@ export class OAuthError extends Error {
 // POST an application/x-www-form-urlencoded body and read the whole response.
 // Follows no redirects; the token endpoint is a fixed URL. http is only reached
 // for loopback endpoints (local dev / tests) — see store.mjs validation.
-function postForm(urlString, formBody) {
+function postForm(urlString, formBody, timeoutMs) {
   return new Promise((resolve, reject) => {
     let url;
     try {
@@ -53,12 +55,22 @@ function postForm(urlString, formBody) {
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
-        res.on("end", () =>
-          resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
-        );
+        res.on("end", () => {
+          clearTimeout(timer);
+          resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") });
+        });
+        res.on("error", fail);
       },
     );
-    req.on("error", (err) => reject(new OAuthError(`Token endpoint unreachable: ${err.message}`)));
+    const timer = setTimeout(() => {
+      fail(new Error(`no answer within ${timeoutMs} ms`));
+      req.destroy();
+    }, timeoutMs);
+    function fail(err) {
+      clearTimeout(timer);
+      reject(new OAuthError(`Token endpoint unreachable: ${err.message}`));
+    }
+    req.on("error", fail);
     req.end(payload);
   });
 }
@@ -78,6 +90,7 @@ export async function refreshAccessToken({
   clientSecret = null,
   refreshToken,
   scope = null,
+  timeoutMs = TOKEN_TIMEOUT_MS,
 }) {
   const form = new URLSearchParams();
   form.set("grant_type", "refresh_token");
@@ -86,7 +99,7 @@ export async function refreshAccessToken({
   if (clientSecret) form.set("client_secret", clientSecret);
   if (scope) form.set("scope", scope);
 
-  const { status, body } = await postForm(tokenEndpoint, form.toString());
+  const { status, body } = await postForm(tokenEndpoint, form.toString(), timeoutMs);
 
   let parsed = null;
   if (body) {
