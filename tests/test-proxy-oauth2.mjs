@@ -54,7 +54,8 @@ function startTokenEndpoint() {
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
         stats.count += 1;
-        stats.lastBody = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        stats.rawBody = Buffer.concat(chunks).toString("utf8");
+        stats.lastBody = new URLSearchParams(stats.rawBody);
         if (cfg.mode === "invalid_grant") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end('{"error":"invalid_grant","error_description":"Token revoked"}');
@@ -63,7 +64,9 @@ function startTokenEndpoint() {
         if (cfg.mode === "refuse") {
           const { body } = cfg.refusal;
           res.writeHead(cfg.refusal.status, { "Content-Type": cfg.refusal.type });
-          res.end(typeof body === "function" ? body(stats.lastBody.get("refresh_token")) : body);
+          res.end(
+            typeof body === "function" ? body(stats.lastBody.get("refresh_token"), stats.rawBody) : body,
+          );
           return;
         }
         const body = {
@@ -136,6 +139,32 @@ describe("oauth.refreshAccessToken (unit)", () => {
     token.cfg.mode = "ok";
   });
 
+  it("redacts the refresh token and client secret from a refusal, raw or form-encoded", async () => {
+    const refreshToken = "1//0g+abc/def=x y";
+    const clientSecret = "s3cr*t&=";
+    token.cfg.mode = "refuse";
+    token.cfg.refusal = {
+      status: 400,
+      type: "application/json",
+      body: (rt, raw) =>
+        JSON.stringify({ error: raw, error_description: `bad grant ${rt}: ${raw}`, message: raw }),
+    };
+    const err = await refreshAccessToken({
+      tokenEndpoint: token.url,
+      clientId: "cid",
+      clientSecret,
+      refreshToken,
+    }).catch((e) => e);
+    token.cfg.mode = "ok";
+    assert.ok(err instanceof OAuthError);
+    const seen = [err.message, err.publicCode || "", ...err.refusals].join("\n");
+    for (const secret of [refreshToken, clientSecret]) {
+      for (const form of [secret, encodeURIComponent(secret), new URLSearchParams({ v: secret }).toString().slice(2)]) {
+        assert.ok(!seen.includes(form), `leaked ${form}`);
+      }
+    }
+  });
+
   it("reads a dead refresh token from invalid_grant or from the refusal's code or text", () => {
     const cases = [
       ["invalid_grant", { oauthError: "invalid_grant", status: 400, refusals: ["Token revoked"] }, true],
@@ -155,6 +184,9 @@ describe("oauth.refreshAccessToken (unit)", () => {
       ["5xx", { status: 503, refusals: ["Invalid refresh token"] }, false],
       ["transport", {}, false],
       ["split across fields", { oauthError: "invalid", status: 400, refusals: ["invalid", "Refresh token is required"] }, false],
+      ["no longer valid", { status: 400, refusals: ["The refresh token is no longer valid"] }, true],
+      ["already used", { status: 400, refusals: ["Refresh token has already been used"] }, true],
+      ["does not exist", { status: 400, refusals: ["refresh token does not exist"] }, true],
     ];
     for (const [name, opts, dead] of cases) {
       assert.equal(isDeadRefreshToken(new OAuthError("Token refresh failed", opts)), dead, name);
@@ -263,6 +295,7 @@ describe("oauth2 credential through the proxy", () => {
     ["object error", 400, "application/json", '{"error":{"code":7}}', 502],
     ["503", 503, "text/plain", "Service Unavailable", 502],
     ["split across fields", 400, "application/json", '{"error":"invalid","message":"Refresh token is required"}', 502],
+    ["nested error object", 400, "application/json", '{"error":{"code":"x","message":"Refresh token is no longer valid"}}', 401],
     ["token echoed in a dead refusal", 400, "application/json", (rt) => JSON.stringify({ error: rt, error_description: `Invalid refresh token ${rt}` }), 401],
     ["token echoed in a fault", 400, "application/json", (rt) => JSON.stringify({ error: "server_error", error_description: `no grant for ${rt}` }), 502],
   ];

@@ -54,12 +54,13 @@ publishes it and cannot generate this file. Notable changes are recorded here by
   error code instead of `invalid_grant`: a 400 or 401 whose code, or one
   refusal field on its own (`error`, `error_description`, `message` or a
   plain-text body), names the refresh token invalid, expired, revoked, not
-  valid or not found counts too (`invalid_refresh_token`, "Refresh token not
-  found"). `invalid_client`, `invalid_request`, `invalid_scope`,
+  valid, not found, no longer valid, already used or nonexistent counts too
+  (`invalid_refresh_token`, "Refresh token not found"); a nested `error`
+  object's `code` and `message` are read as well. `invalid_client`, `invalid_request`, `invalid_scope`,
   `unauthorized_client`, `unsupported_grant_type` and 5xx answers stay 502
   `oauth_refresh_failed`.
 - A refresh failure never echoes the refresh token or client secret back:
-  both are redacted from the provider's refusal before any of it reaches the
+  both, raw and form-encoded, are redacted from the provider's refusal before any of it reaches the
   answer, the detail is capped at 200 characters, and the provider's code is
   named in the 401 message only when it is shaped like a code. A non-string
   `error` is no longer printed as `[object Object]`.

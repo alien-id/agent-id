@@ -82,7 +82,7 @@ const NOT_A_DEAD_TOKEN = new Set([
 // (`invalid_refresh_token`) and prose ("Refresh token not found") read alike.
 const DEAD_REFRESH_TOKEN = [
   /(?<![a-z])(invalid|expired|revoked|unknown)[\s_-]+refresh[\s_-]?tokens?(?![a-z])/i,
-  /(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|not[\s_-]+valid|not[\s_-]+found)(?![a-z])/i,
+  /(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|not[\s_-]+valid|not[\s_-]+found|no[\s_-]+longer[\s_-]+valid|already[\s_-]+been[\s_-]+used|does[\s_-]+not[\s_-]+exist)(?![a-z])/i,
 ];
 
 const REFUSAL_MAX = 500;
@@ -138,19 +138,35 @@ export async function refreshAccessToken({
   }
 
   if (status < 200 || status >= 300 || (parsed && parsed.error)) {
-    // A refusal can echo what was sent; nothing of it leaves unredacted.
-    const secrets = [refreshToken, clientSecret].filter(Boolean);
+    // A refusal can echo what was sent, raw or form-encoded; nothing of it
+    // leaves unredacted.
+    const secrets = [
+      ...new Set(
+        [refreshToken, clientSecret]
+          .filter(Boolean)
+          .flatMap((v) => [v, encodeURIComponent(v), new URLSearchParams({ v }).toString().slice(2)]),
+      ),
+    ].sort((a, b) => b.length - a.length);
     const redact = (v) => secrets.reduce((out, secret) => out.split(secret).join("[redacted]"), v);
     const text = (v) => (typeof v === "string" && v ? v : null);
-    const oauthError = text(parsed?.error);
+    const nested = parsed?.error && typeof parsed.error === "object" ? parsed.error : null;
+    const oauthError = text(parsed?.error) || text(nested?.code);
     const fields =
       parsed && typeof parsed === "object"
-        ? [oauthError, text(parsed.error_description), text(parsed.message)]
+        ? [
+            oauthError,
+            text(parsed.error_description),
+            text(parsed.message),
+            text(nested?.message),
+            text(nested?.error_description),
+          ]
         : [text(body)];
     const refusals = fields.filter(Boolean).map((v) => redact(v).slice(0, REFUSAL_MAX));
     const code = oauthError && redact(oauthError);
     const publicCode = code && CODE_SHAPE.test(code) ? code : null;
-    const detail = redact(text(parsed?.error_description) || oauthError || `HTTP ${status}`).slice(
+    const detail = redact(
+      text(parsed?.error_description) || text(nested?.message) || oauthError || `HTTP ${status}`,
+    ).slice(
       0,
       DETAIL_MAX,
     );
