@@ -699,7 +699,7 @@ async function cmdStart(flags) {
         at: Date.now(),
       };
       const written = { ...proxyStateBase, reloadSeq, reloadedAt, lastReload };
-      stateWrites = stateWrites.then(() => writeProxyState(paths, written));
+      stateWrites = stateWrites.catch(() => {}).then(() => writeProxyState(paths, written));
       await stateWrites;
       stderr(
         result.ok
