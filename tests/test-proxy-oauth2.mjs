@@ -60,19 +60,9 @@ function startTokenEndpoint() {
           res.end('{"error":"invalid_grant","error_description":"Token revoked"}');
           return;
         }
-        if (cfg.mode === "custom_dead") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end('{"error":"bad_refresh","error_description":"Invalid refresh token"}');
-          return;
-        }
-        if (cfg.mode === "invalid_client") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end('{"error":"invalid_client","error_description":"Client authentication failed"}');
-          return;
-        }
-        if (cfg.mode === "unavailable") {
-          res.writeHead(503, { "Content-Type": "text/plain" });
-          res.end("Service Unavailable");
+        if (cfg.mode === "refuse") {
+          res.writeHead(cfg.refusal.status, { "Content-Type": cfg.refusal.type });
+          res.end(cfg.refusal.body);
           return;
         }
         const body = {
@@ -145,15 +135,28 @@ describe("oauth.refreshAccessToken (unit)", () => {
     token.cfg.mode = "ok";
   });
 
-  it("reads a dead refresh token from invalid_grant or from the error text", () => {
-    const dead = (message, opts) => isDeadRefreshToken(new OAuthError(message, opts));
-    assert.equal(dead("Token refresh failed: Token revoked", { oauthError: "invalid_grant", status: 400 }), true);
-    assert.equal(dead("Token refresh failed: Invalid refresh token", { oauthError: "bad_refresh", status: 400 }), true);
-    assert.equal(dead("Token refresh failed: refresh_token expired", { oauthError: "x", status: 401 }), true);
-    assert.equal(dead("Token refresh failed: Client authentication failed", { oauthError: "invalid_client", status: 400 }), false);
-    assert.equal(dead("Token refresh failed: Invalid refresh token", { status: 503 }), false);
-    assert.equal(dead("Token refresh failed: refresh_token is required", { oauthError: "invalid_request", status: 400 }), false);
-    assert.equal(dead("Token endpoint unreachable: ECONNREFUSED"), false);
+  it("reads a dead refresh token from invalid_grant or from the refusal's code or text", () => {
+    const cases = [
+      ["invalid_grant", { oauthError: "invalid_grant", status: 400, refusal: "Token revoked" }, true],
+      ["own code, prose", { oauthError: "bad_refresh", status: 400, refusal: "Invalid refresh token" }, true],
+      ["code only", { oauthError: "invalid_refresh_token", status: 400 }, true],
+      ["code, reversed", { oauthError: "refresh_token_expired", status: 400 }, true],
+      ["code, expired first", { oauthError: "expired_refresh_token", status: 401 }, true],
+      ["not found", { status: 400, refusal: "Refresh token not found" }, true],
+      ["not valid", { status: 400, refusal: "The refresh token is not valid" }, true],
+      ["have expired", { status: 400, refusal: "Refresh tokens have expired" }, true],
+      ["required", { oauthError: "invalid_request", status: 400, refusal: "Invalid request: refresh_token is required" }, false],
+      ["required, own code", { oauthError: "bad", status: 400, refusal: "Invalid request: refresh_token is required" }, false],
+      ["scope", { status: 400, refusal: "Invalid scope requested for this refresh token" }, false],
+      ["client", { status: 400, refusal: "Invalid client; cannot exchange refresh token" }, false],
+      ["client secret", { oauthError: "invalid_client", status: 400, refusal: "Client secret is invalid for refresh token requests" }, false],
+      ["unauthorized_client", { oauthError: "unauthorized_client", status: 400, refusal: "Invalid refresh token" }, false],
+      ["5xx", { status: 503, refusal: "Invalid refresh token" }, false],
+      ["transport", {}, false],
+    ];
+    for (const [name, opts, dead] of cases) {
+      assert.equal(isDeadRefreshToken(new OAuthError("Token refresh failed", opts)), dead, name);
+    }
     assert.equal(isDeadRefreshToken(new Error("Invalid refresh token")), false);
   });
 });
@@ -248,27 +251,29 @@ describe("oauth2 credential through the proxy", () => {
     token.cfg.mode = "ok";
   });
 
-  it("a non-standard refusal naming the refresh token invalid surfaces as 401", async () => {
-    token.cfg.mode = "custom_dead";
-    clock += 3600 * 1000 + 1;
-    const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
-    assert.equal(r.status, 401);
-    const body = JSON.parse(r.body);
-    assert.equal(body.error, "oauth_refresh_token_invalid");
-    assert.match(body.message, /refresh token rejected \(bad_refresh\)/);
-    token.cfg.mode = "ok";
-  });
-
-  it("invalid_client and a 503 stay upstream faults (502)", async () => {
-    for (const mode of ["invalid_client", "unavailable"]) {
-      token.cfg.mode = mode;
+  const refusals = [
+    ["own code + description", 400, "application/json", '{"error":"bad_refresh","error_description":"Invalid refresh token"}', 401],
+    ["prose as the code", 400, "application/json", '{"error":"Invalid refresh token"}', 401],
+    ["dead-token code alone", 400, "application/json", '{"error":"invalid_refresh_token"}', 401],
+    ["message field", 400, "application/json", '{"message":"Invalid refresh token"}', 401],
+    ["plain text", 400, "text/plain", "Invalid refresh token", 401],
+    ["invalid_client naming the refresh token", 400, "application/json", '{"error":"invalid_client","error_description":"Client secret is invalid for refresh token requests"}', 502],
+    ["object error", 400, "application/json", '{"error":{"code":7}}', 502],
+    ["503", 503, "text/plain", "Service Unavailable", 502],
+  ];
+  for (const [name, status, type, body, want] of refusals) {
+    it(`refusal: ${name} → ${want}`, async () => {
+      token.cfg.mode = "refuse";
+      token.cfg.refusal = { status, type, body };
       clock += 3600 * 1000 + 1;
       const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
-      assert.equal(r.status, 502, mode);
-      assert.equal(JSON.parse(r.body).error, "oauth_refresh_failed", mode);
-    }
-    token.cfg.mode = "ok";
-  });
+      assert.equal(r.status, want);
+      const answer = JSON.parse(r.body);
+      assert.equal(answer.error, want === 401 ? "oauth_refresh_token_invalid" : "oauth_refresh_failed");
+      assert.doesNotMatch(answer.message, /\[object Object\]/);
+      token.cfg.mode = "ok";
+    });
+  }
 });
 
 describe("loadOauthSecretsFile (unit)", () => {

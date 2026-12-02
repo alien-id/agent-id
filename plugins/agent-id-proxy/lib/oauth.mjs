@@ -15,11 +15,14 @@ import http from "node:http";
 import https from "node:https";
 
 export class OAuthError extends Error {
-  constructor(message, { oauthError = null, status = null } = {}) {
+  constructor(message, { oauthError = null, status = null, refusal = null } = {}) {
     super(message);
     this.name = "OAuthError";
     this.oauthError = oauthError; // RFC 6749 §5.2 error code, e.g. "invalid_grant"
     this.status = status; // HTTP status from the token endpoint, if any
+    // The endpoint's refusal text, bounded; read by isDeadRefreshToken only,
+    // never put in a message, since a refusal body can echo the token.
+    this.refusal = refusal;
   }
 }
 
@@ -63,20 +66,37 @@ function postForm(urlString, formBody) {
   });
 }
 
-// Some token endpoints refuse a dead refresh token with their own error code
-// instead of `invalid_grant`; their text still names it.
-const DEAD_REFRESH_TOKEN =
-  /\b(invalid|expired|revoked)\b.*\brefresh[ _-]?token\b|\brefresh[ _-]?token\b.*\b(invalid|expired|revoked)\b/i;
+// Standard codes for a fault of the client or the request, never of the token.
+const NOT_A_DEAD_TOKEN = new Set([
+  "invalid_client",
+  "invalid_request",
+  "invalid_scope",
+  "unauthorized_client",
+  "unsupported_grant_type",
+]);
+
+// Some token endpoints refuse a dead refresh token with their own code or text
+// instead of `invalid_grant`. `_`, `-` and spaces all separate words, so a code
+// (`invalid_refresh_token`) and prose ("Refresh token not found") read alike.
+const DEAD_REFRESH_TOKEN = [
+  /(?<![a-z])(invalid|expired|revoked|unknown)[\s_-]+refresh[\s_-]?tokens?(?![a-z])/i,
+  /(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|not[\s_-]+valid|not[\s_-]+found)(?![a-z])/i,
+];
+
+const REFUSAL_MAX = 500;
 
 /**
  * Whether a refresh failure means the refresh token itself is dead, so only
- * a re-mint helps: `invalid_grant`, or a 400/401 whose error text says so.
+ * a re-mint helps: `invalid_grant`, or a 400/401 whose code or refusal text
+ * names the refresh token dead.
  */
 export function isDeadRefreshToken(err) {
   if (!(err instanceof OAuthError)) return false;
   if (err.oauthError === "invalid_grant") return true;
+  if (NOT_A_DEAD_TOKEN.has(err.oauthError)) return false;
   if (err.status !== 400 && err.status !== 401) return false;
-  return DEAD_REFRESH_TOKEN.test(`${err.oauthError || ""} ${err.message}`);
+  const text = `${err.oauthError || ""} ${err.refusal ?? err.message}`;
+  return DEAD_REFRESH_TOKEN.some((re) => re.test(text));
 }
 
 /**
@@ -114,9 +134,15 @@ export async function refreshAccessToken({
   }
 
   if (status < 200 || status >= 300 || (parsed && parsed.error)) {
-    const oauthError = parsed?.error || null;
-    const detail = parsed?.error_description || parsed?.error || `HTTP ${status}`;
-    throw new OAuthError(`Token refresh failed: ${detail}`, { oauthError, status });
+    const text = (v) => (typeof v === "string" && v ? v : null);
+    const oauthError = text(parsed?.error);
+    const detail = text(parsed?.error_description) || oauthError || `HTTP ${status}`;
+    const refusal = (
+      parsed && typeof parsed === "object"
+        ? [oauthError, text(parsed.error_description), text(parsed.message)].filter(Boolean).join(" ")
+        : body || ""
+    ).slice(0, REFUSAL_MAX);
+    throw new OAuthError(`Token refresh failed: ${detail}`, { oauthError, status, refusal });
   }
 
   if (!parsed || typeof parsed.access_token !== "string") {
