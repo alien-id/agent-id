@@ -46,3 +46,11 @@ publishes it and cannot generate this file. Notable changes are recorded here by
   (no second decrypted copy in the heap) and its cached OAuth refresh tokens are
   dropped so a re-authorized credential's new refresh token wins, while still-valid
   access tokens are kept — a reopen costs no extra token-endpoint round trips.
+
+### Patch Changes
+
+- An oauth2 refresh refused because the refresh token is dead now surfaces as
+  401 `oauth_refresh_token_invalid` even when the token endpoint uses its own
+  error code instead of `invalid_grant`: a 400 or 401 whose error text names
+  the refresh token invalid, expired or revoked counts too. `invalid_client`,
+  other 400s and 5xx answers stay 502 `oauth_refresh_failed`.

@@ -23,6 +23,7 @@ import { createProxy } from "../plugins/agent-id-proxy/lib/proxy.mjs";
 import {
   loadOauthSecretsFile,
   refreshAccessToken,
+  isDeadRefreshToken,
   OAuthError,
 } from "../plugins/agent-id-proxy/lib/oauth.mjs";
 
@@ -57,6 +58,21 @@ function startTokenEndpoint() {
         if (cfg.mode === "invalid_grant") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end('{"error":"invalid_grant","error_description":"Token revoked"}');
+          return;
+        }
+        if (cfg.mode === "custom_dead") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end('{"error":"bad_refresh","error_description":"Invalid refresh token"}');
+          return;
+        }
+        if (cfg.mode === "invalid_client") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end('{"error":"invalid_client","error_description":"Client authentication failed"}');
+          return;
+        }
+        if (cfg.mode === "unavailable") {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("Service Unavailable");
           return;
         }
         const body = {
@@ -127,6 +143,18 @@ describe("oauth.refreshAccessToken (unit)", () => {
       (err) => err instanceof OAuthError && err.oauthError === "invalid_grant",
     );
     token.cfg.mode = "ok";
+  });
+
+  it("reads a dead refresh token from invalid_grant or from the error text", () => {
+    const dead = (message, opts) => isDeadRefreshToken(new OAuthError(message, opts));
+    assert.equal(dead("Token refresh failed: Token revoked", { oauthError: "invalid_grant", status: 400 }), true);
+    assert.equal(dead("Token refresh failed: Invalid refresh token", { oauthError: "bad_refresh", status: 400 }), true);
+    assert.equal(dead("Token refresh failed: refresh_token expired", { oauthError: "x", status: 401 }), true);
+    assert.equal(dead("Token refresh failed: Client authentication failed", { oauthError: "invalid_client", status: 400 }), false);
+    assert.equal(dead("Token refresh failed: Invalid refresh token", { status: 503 }), false);
+    assert.equal(dead("Token refresh failed: refresh_token is required", { oauthError: "invalid_request", status: 400 }), false);
+    assert.equal(dead("Token endpoint unreachable: ECONNREFUSED"), false);
+    assert.equal(isDeadRefreshToken(new Error("Invalid refresh token")), false);
   });
 });
 
@@ -217,6 +245,28 @@ describe("oauth2 credential through the proxy", () => {
     const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
     assert.equal(r.status, 401);
     assert.equal(JSON.parse(r.body).error, "oauth_refresh_token_invalid");
+    token.cfg.mode = "ok";
+  });
+
+  it("a non-standard refusal naming the refresh token invalid surfaces as 401", async () => {
+    token.cfg.mode = "custom_dead";
+    clock += 3600 * 1000 + 1;
+    const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
+    assert.equal(r.status, 401);
+    const body = JSON.parse(r.body);
+    assert.equal(body.error, "oauth_refresh_token_invalid");
+    assert.match(body.message, /refresh token rejected \(bad_refresh\)/);
+    token.cfg.mode = "ok";
+  });
+
+  it("invalid_client and a 503 stay upstream faults (502)", async () => {
+    for (const mode of ["invalid_client", "unavailable"]) {
+      token.cfg.mode = mode;
+      clock += 3600 * 1000 + 1;
+      const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
+      assert.equal(r.status, 502, mode);
+      assert.equal(JSON.parse(r.body).error, "oauth_refresh_failed", mode);
+    }
     token.cfg.mode = "ok";
   });
 });

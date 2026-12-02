@@ -63,6 +63,22 @@ function postForm(urlString, formBody) {
   });
 }
 
+// Some token endpoints refuse a dead refresh token with their own error code
+// instead of `invalid_grant`; their text still names it.
+const DEAD_REFRESH_TOKEN =
+  /\b(invalid|expired|revoked)\b.*\brefresh[ _-]?token\b|\brefresh[ _-]?token\b.*\b(invalid|expired|revoked)\b/i;
+
+/**
+ * Whether a refresh failure means the refresh token itself is dead, so only
+ * a re-mint helps: `invalid_grant`, or a 400/401 whose error text says so.
+ */
+export function isDeadRefreshToken(err) {
+  if (!(err instanceof OAuthError)) return false;
+  if (err.oauthError === "invalid_grant") return true;
+  if (err.status !== 400 && err.status !== 401) return false;
+  return DEAD_REFRESH_TOKEN.test(`${err.oauthError || ""} ${err.message}`);
+}
+
 /**
  * Exchange a refresh token for a fresh access token (RFC 6749 §6).
  *
