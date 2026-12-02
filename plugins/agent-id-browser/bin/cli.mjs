@@ -154,8 +154,8 @@ async function cmdAutoLogin(flags) {
   }
 
   try {
-    const cred = vault.get(credName);
-    if (!cred || cred.type !== "login") {
+    const cred = { ...vault.get(credName) };
+    if (cred.type !== "login") {
       const e = new Error(
         `no 'login' credential named '${credName}' — add one with ` +
           "`agent-id-vault add --type login --login-url … --form`",
@@ -217,11 +217,16 @@ async function cmdAutoLogin(flags) {
         // The run corrects a stored `otp: none` the moment the site asks for a
         // code; the vault is ours to write, so the correction lands here.
         onOtpModeCorrected: async (otp) => {
-          const stored = vault.get(credName);
-          if (!stored) return;
-          stored.otp = otp;
-          vault.add(stored);
-          await vault.save();
+          await vault.beginWrite();
+          try {
+            const stored = vault.get(credName);
+            if (!stored) return;
+            stored.otp = otp;
+            vault.add(stored);
+            await vault.save();
+          } finally {
+            vault.endWrite();
+          }
         },
       });
     } catch (err) {
@@ -267,6 +272,7 @@ async function cmdAutoLogin(flags) {
       return;
     }
 
+    await vault.beginWrite();
     vault.touchLastUsed(credName);
     // A credential the owner chose not to keep was kept for the sign-in that
     // just completed and no longer; the session in the browser's profile is

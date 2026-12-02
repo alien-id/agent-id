@@ -912,6 +912,19 @@ export function removeCredential(payload, name) {
   return removed;
 }
 
+export function renameCredential(payload, name, to) {
+  const idx = payload.credentials.findIndex((c) => c.name === name);
+  if (idx < 0) return null;
+  if (getCredential(payload, to)) throw new Error(`A credential named '${to}' already exists`);
+  const renamed = { ...payload.credentials[idx], name: to, updatedAt: nowMs() };
+  validateRecord(renamed);
+  payload.credentials[idx] = renamed;
+  for (const c of payload.credentials) {
+    if (c.billingAddress === name) c.billingAddress = to;
+  }
+  return renamed;
+}
+
 export function getCredential(payload, name) {
   return payload.credentials.find((c) => c.name === name) || null;
 }

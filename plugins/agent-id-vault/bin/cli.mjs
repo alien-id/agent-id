@@ -194,6 +194,37 @@ function parseCsvFlag(raw) {
   return list.length ? list : null;
 }
 
+async function openForWrite(flags) {
+  const vault = await openWithFlags(flags);
+  try {
+    await vault.beginWrite();
+  } catch (err) {
+    vault.lock();
+    throw err;
+  }
+  return vault;
+}
+
+async function withCurrentRecord(vault, seen, edited, fields) {
+  const shown = JSON.stringify([seen.createdAt, ...fields.map((f) => seen[f])]);
+  await vault.beginWrite();
+  const current = vault.get(seen.name);
+  if (!current) {
+    outputError(`No credential named '${seen.name}'`);
+    return null;
+  }
+  if (JSON.stringify([current.createdAt, ...fields.map((f) => current[f])]) !== shown) {
+    outputError(`Credential '${seen.name}' was changed in the meantime — nothing was changed; run it again`);
+    return null;
+  }
+  const next = { ...current };
+  for (const field of fields) {
+    if (field in edited) next[field] = edited[field];
+    else delete next[field];
+  }
+  return next;
+}
+
 async function openWithFlags(flags, { allowPrompt = true } = {}) {
   const stateDir = resolveStateDir(flags);
   const useAgentKey = flags["agent-key"] !== false; // `--no-agent-key` opts out
@@ -776,6 +807,19 @@ async function takenNameRefusalBeforeForm(flags, name) {
   }
 }
 
+const SECRET_INPUT = {
+  bearer: "value",
+  secret: "value",
+  header: "value",
+  query: "value",
+  cookie: "value",
+  basic: "password",
+  totp: "secret",
+  "cookie-jar": "jar",
+  oauth2: "refresh-token",
+  login: "password",
+};
+
 async function cmdAdd(flags) {
   const name = flags.name;
   const type = flags.type;
@@ -992,6 +1036,21 @@ async function cmdAdd(flags) {
 
   const vault = await openWithFlags(flags);
   try {
+    const refusedEarly = takenNameRefusal(vault.get(name), flags, name);
+    if (refusedEarly) return outputError(refusedEarly);
+    if (type === "login" && !(formValues ? formValues.username : flags.username)) {
+      return outputError("--username input required for login");
+    }
+    const given = {};
+    if (SECRET_INPUT[type] && !(type === "login" && flags.passwordless)) {
+      given[SECRET_INPUT[type]] = await secret(SECRET_INPUT[type]);
+    }
+    if (type === "oauth2") given["client-secret"] = await secretFileEnv("client-secret");
+    if (type === "login" && loginOtpMode({ otp: flags.otp ? String(flags.otp) : null }) === "totp") {
+      given["totp-secret"] = formValues ? formValues.totpSecret : await secretFileEnv("totp-secret");
+    }
+    await vault.beginWrite();
+
     const record = {
       name,
       type,
@@ -1038,14 +1097,14 @@ async function cmdAdd(flags) {
     switch (type) {
       case "bearer":
       case "secret": {
-        const value = await secret("value");
+        const value = given.value;
         if (!value) return outputError("Value required (--value-file / --value-env / stdin / --form)");
         record.value = value;
         break;
       }
       case "basic": {
         record.username = formValues ? formValues.username : flags.username;
-        record.password = await secret("password");
+        record.password = given.password;
         if (!record.username || !record.password) {
           return outputError("--username and password input required for basic auth");
         }
@@ -1053,7 +1112,7 @@ async function cmdAdd(flags) {
       }
       case "header": {
         record.headerName = flags["header-name"];
-        record.value = await secret("value");
+        record.value = given.value;
         if (!record.headerName || !record.value) {
           return outputError("--header-name and value input required");
         }
@@ -1061,7 +1120,7 @@ async function cmdAdd(flags) {
       }
       case "query": {
         record.paramName = flags["param-name"];
-        record.value = await secret("value");
+        record.value = given.value;
         if (!record.paramName || !record.value) {
           return outputError("--param-name and value input required");
         }
@@ -1069,14 +1128,14 @@ async function cmdAdd(flags) {
       }
       case "cookie": {
         record.cookieName = flags["cookie-name"];
-        record.value = await secret("value");
+        record.value = given.value;
         if (!record.cookieName || !record.value) {
           return outputError("--cookie-name and value input required");
         }
         break;
       }
       case "totp": {
-        record.secret = await secret("secret");
+        record.secret = given.secret;
         record.period = Number(flags.period || 30);
         record.digits = Number(flags.digits || 6);
         record.algorithm = flags.algorithm || "SHA1";
@@ -1084,7 +1143,7 @@ async function cmdAdd(flags) {
         break;
       }
       case "cookie-jar": {
-        const json = await secret("jar");
+        const json = given.jar;
         if (!json) return outputError("Cookie jar JSON required");
         record.cookies = JSON.parse(json);
         break;
@@ -1099,11 +1158,11 @@ async function cmdAdd(flags) {
       case "oauth2": {
         record.tokenEndpoint = flags["token-endpoint"];
         record.clientId = flags["client-id"];
-        const clientSecret = await secretFileEnv("client-secret");
+        const clientSecret = given["client-secret"];
         if (clientSecret) record.clientSecret = clientSecret;
         if (flags.scope) record.scope = String(flags.scope);
         // The refresh token is the long-lived secret — from form/file/env/stdin, never argv.
-        record.refreshToken = await secret("refresh-token");
+        record.refreshToken = given["refresh-token"];
         if (!record.tokenEndpoint || !record.clientId || !record.refreshToken) {
           return outputError(
             "oauth2 needs --token-endpoint, --client-id, and a refresh token " +
@@ -1162,13 +1221,10 @@ async function cmdAdd(flags) {
       }
       case "login": {
         record.username = formValues ? formValues.username : flags.username;
-        if (!record.username) {
-          return outputError("--username input required for login");
-        }
         if (flags.passwordless) {
           record.passwordless = true;
         } else {
-          record.password = await secret("password");
+          record.password = given.password;
           if (!record.password) {
             return outputError("password input required for login (or pass --passwordless)");
           }
@@ -1182,9 +1238,7 @@ async function cmdAdd(flags) {
         if (otp === "totp") {
           // Seed from the form, or --totp-secret-file/-env. Accepts a raw base32
           // secret or a full otpauth:// URI; parsed + validated in-vault.
-          const seedInput = formValues
-            ? formValues.totpSecret
-            : await secretFileEnv("totp-secret");
+          const seedInput = given["totp-secret"];
           if (!seedInput) {
             return outputError(
               "otp totp needs a TOTP seed (--form, --totp-secret-file/-env) — " +
@@ -1324,7 +1378,7 @@ async function cmdSetTotp(flags) {
     return outputError(`TOTP seed: ${err.message}`);
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1397,7 +1451,7 @@ async function cmdSetAnswer(flags) {
     return outputError("an answer is required (--form, --answer-file, --answer-env, or stdin)");
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1433,7 +1487,7 @@ async function cmdSetRecipe(flags) {
     }
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1464,7 +1518,7 @@ async function cmdSetDomains(flags) {
     return outputError("--domains <host[,host…]> is required (wildcards like *.example.com are allowed)");
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1492,7 +1546,7 @@ async function cmdSetLoginUrl(flags) {
   const loginUrl = flags["login-url"] ? String(flags["login-url"]).trim() : "";
   if (!loginUrl) return outputError("--login-url <URL> is required");
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1521,7 +1575,7 @@ async function cmdSetOtp(flags) {
     return outputError(`--otp must be one of: ${LOGIN_OTP_MODES.join(", ")}`);
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
@@ -1612,7 +1666,7 @@ async function cmdGenerate(flags) {
     return outputError(`--access must be one of ${ACCESS_LEVELS.join(", ")}`);
   }
 
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     if (vault.has(name) && !flags.overwrite) {
       return outputError(`Credential '${name}' already exists (pass --overwrite to replace it)`);
@@ -1791,7 +1845,9 @@ async function cmdSetAccess(flags) {
       }
     }
 
-    vault.add(after);
+    const next = await withCurrentRecord(vault, rec, after, ["access", "accessRules"]);
+    if (!next) return;
+    vault.add(next);
     await vault.save();
     stderr(`Access on '${name}' is now: ${describeAccess(after)}.`);
     outputJson({
@@ -1919,7 +1975,9 @@ async function cmdSetTypedData(flags) {
       }
     }
 
-    vault.add(after);
+    const next = await withCurrentRecord(vault, rec, after, ["typedDataAllowlist"]);
+    if (!next) return;
+    vault.add(next);
     await vault.save();
     stderr(`'${name}' now signs: ${describeTypedData(after)}.`);
     outputJson({
@@ -2103,7 +2161,9 @@ async function cmdSetWithdrawal(flags) {
     } catch (err) {
       return outputError(`${err.message} — nothing was changed`);
     }
-    vault.add(after);
+    const next = await withCurrentRecord(vault, rec, after, ["withdrawalAllowlist"]);
+    if (!next) return;
+    vault.add(next);
     await vault.save();
     stderr(`Funds leave '${name}' only to: ${describeWithdrawals(after)}.`);
     outputJson({
@@ -2182,7 +2242,9 @@ async function cmdSetDailyLimit(flags) {
     } catch (err) {
       return outputError(`${err.message} — nothing was changed`);
     }
-    vault.add(after);
+    const next = await withCurrentRecord(vault, rec, after, ["dailySpendLimitUsd"]);
+    if (!next) return;
+    vault.add(next);
     await vault.save();
     stderr(`'${name}' trades within: ${describeDailyLimit(after)}.`);
     outputJson({ ok: true, name, dailySpendLimitUsd: after.dailySpendLimitUsd ?? null });
@@ -2287,7 +2349,9 @@ async function cmdSetRefund(flags) {
     } catch (err) {
       return outputError(`${err.message} — nothing was changed`);
     }
-    vault.add(after);
+    const next = await withCurrentRecord(vault, rec, after, ["refundAddresses"]);
+    if (!next) return;
+    vault.add(next);
     await vault.save();
     stderr(`Refunds for '${name}' go to: ${describeRefunds(after)}.`);
     outputJson({ ok: true, name, refundAddresses: after.refundAddresses ?? null });
@@ -2521,9 +2585,9 @@ async function cmdSetAddress(flags) {
   if (!flags.form) {
     return outputError("set-address takes --form: the owner types the address, never the agent");
   }
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
-    const rec = vault.get(name);
+    let rec = vault.get(name);
     if (!rec) return outputError(`No credential named '${name}'`);
     if (rec.type !== "card") {
       return outputError(
@@ -2549,6 +2613,7 @@ async function cmdSetAddress(flags) {
         return answer("existing");
       }
     }
+    vault.endWrite();
     let values;
     try {
       values = await collectBillingAddress(name, { cardIsKept: !isTransient(rec) });
@@ -2570,6 +2635,9 @@ async function cmdSetAddress(flags) {
       }
       return outputError(`secure form: ${err.message}`);
     }
+    await vault.beginWrite();
+    rec = vault.get(name);
+    if (rec?.type !== "card") return outputError(`No card named '${name}'`);
     attachBillingAddress(rec, values, vault);
     if (!billingOf(rec, vault)) {
       return outputError("the address form came back empty; nothing was stored");
@@ -2600,13 +2668,38 @@ async function cmdList(flags) {
 async function cmdRemove(flags) {
   const name = flags.name;
   if (!name) return outputError("--name <NAME> is required");
-  const vault = await openWithFlags(flags);
+  const vault = await openForWrite(flags);
   try {
     const removed = vault.remove(name);
     if (!removed) return outputError(`No credential named '${name}'`);
     await vault.save();
     stderr(`Removed credential '${name}'.`);
     outputJson({ ok: true, name });
+  } finally {
+    vault.lock();
+  }
+}
+
+async function cmdRename(flags) {
+  const { name, to } = flags;
+  if (typeof name !== "string") return outputError("--name <NAME> is required");
+  if (typeof to !== "string") return outputError("--to <NAME> is required");
+  const vault = await openForWrite(flags);
+  try {
+    if (!vault.has(name)) return outputError(`No credential named '${name}'`);
+    if (vault.has(to)) {
+      return outputError(`A credential named '${to}' already exists; nothing was renamed.`);
+    }
+    const renamed = vault.rename(name, to);
+    await vault.save();
+    stderr(`Renamed credential '${name}' to '${to}'.`);
+    outputJson({
+      ok: true,
+      name: to,
+      previousName: name,
+      type: renamed.type,
+      updatedAt: renamed.updatedAt,
+    });
   } finally {
     vault.lock();
   }
@@ -2633,6 +2726,7 @@ async function cmdRekey(flags) {
           confirm: "Confirm: ",
         });
       }
+      await vault.beginWrite();
       const slot = vault.addPassphraseSlot(passphrase);
       await vault.save();
       stderr(`Added passphrase slot ${slot.id}.`);
@@ -2643,6 +2737,7 @@ async function cmdRekey(flags) {
       if (!privateKeyPem) return outputError("No agent key found. Run agent-id-core bootstrap first.");
       const agentId =
         (await readJsonFile(statePaths(stateDir).mainKey, null))?.agentId || null;
+      await vault.beginWrite();
       const slot = vault.addAgentKeySlot(privateKeyPem, agentId);
       await vault.save();
       stderr(`Added agent-key slot ${slot.id} for agent ${agentId || "(unknown)"}.`);
@@ -2656,6 +2751,7 @@ async function cmdRekey(flags) {
       } catch (err) {
         return outputError(`passkey registration failed: ${err.message}`);
       }
+      await vault.beginWrite();
       const slot = vault.addPasskeySlot(passkey.prfSecret, {
         credentialId: passkey.credentialId,
         rpId: passkey.rpId,
@@ -2689,6 +2785,7 @@ async function cmdRekey(flags) {
         );
       }
       const deviceId = flags["device-id"] || null;
+      await vault.beginWrite();
       const slot = vault.addMobileSlot(devicePubKey, deviceId);
       await vault.save();
       stderr(
@@ -2727,6 +2824,7 @@ async function cmdRekey(flags) {
           agentPrivateKeyPem: main.privateKeyPem,
           secret: kek,
         });
+        await vault.beginWrite();
         const slot = vault.addOwnerApprovalSlot(kek, {
           keyRef,
           ssoBaseUrl,
@@ -2744,6 +2842,7 @@ async function cmdRekey(flags) {
     } else if (sub === "remove-slot") {
       const id = Number(flags.id);
       if (!Number.isFinite(id)) return outputError("--id <N> required");
+      await vault.beginWrite();
       const ok = vault.removeSlot(id);
       if (!ok) return outputError(`No slot with id ${id}`);
       await vault.save();
@@ -2821,6 +2920,7 @@ async function cmdMigrate(flags) {
   await initVault({ stateDir, passphrase, privateKeyPem, agentId });
   const vault = await openVault({ stateDir, privateKeyPem });
   try {
+    await vault.beginWrite();
     for (const old of legacy) {
       // Legacy v4 records had no host allowlist; require migrate caller to
       // supply --default-domains, otherwise we tag them as "unrestricted"
@@ -3132,6 +3232,8 @@ function printHelp() {
       "      needs it; an address the vault already holds is linked without asking",
       "  list",
       "  remove --name N",
+      "  rename --name N --to M   the record keeps everything but its name; refuses a",
+      "      name that is taken",
       "  exec [--env VAR=cred.field | --file VAR=cred.field] … -- <cmd> [args…]",
       "      run <cmd> with credentials injected; the agent never sees the value.",
       "      --env  → into the child's environment (MODAL_TOKEN_ID=modal-token.username)",
@@ -3187,6 +3289,7 @@ const commands = {
   "set-address": cmdSetAddress,
   list: cmdList,
   remove: cmdRemove,
+  rename: cmdRename,
   exec: cmdExec,
   rekey: makeRekeyHandler(),
   export: cmdExport,
@@ -3210,6 +3313,9 @@ for (const k of Object.keys(commands)) {
         outputError(err.message);
       } else if (err.code === "VAULT_EXISTS") {
         outputError(err.message);
+      } else if (err.code === "VAULT_BUSY") {
+        outputJson({ ok: false, error: err.code, message: err.message });
+        process.exitCode = 1;
       } else {
         throw err;
       }
