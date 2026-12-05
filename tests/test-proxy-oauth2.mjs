@@ -23,6 +23,7 @@ import { createProxy } from "../plugins/agent-id-proxy/lib/proxy.mjs";
 import {
   loadOauthSecretsFile,
   refreshAccessToken,
+  isDeadRefreshToken,
   OAuthError,
 } from "../plugins/agent-id-proxy/lib/oauth.mjs";
 
@@ -53,10 +54,19 @@ function startTokenEndpoint() {
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
         stats.count += 1;
-        stats.lastBody = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        stats.rawBody = Buffer.concat(chunks).toString("utf8");
+        stats.lastBody = new URLSearchParams(stats.rawBody);
         if (cfg.mode === "invalid_grant") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end('{"error":"invalid_grant","error_description":"Token revoked"}');
+          return;
+        }
+        if (cfg.mode === "refuse") {
+          const { body } = cfg.refusal;
+          res.writeHead(cfg.refusal.status, { "Content-Type": cfg.refusal.type });
+          res.end(
+            typeof body === "function" ? body(stats.lastBody.get("refresh_token"), stats.rawBody) : body,
+          );
           return;
         }
         const body = {
@@ -127,6 +137,72 @@ describe("oauth.refreshAccessToken (unit)", () => {
       (err) => err instanceof OAuthError && err.oauthError === "invalid_grant",
     );
     token.cfg.mode = "ok";
+  });
+
+  it("redacts the refresh token and client secret from a refusal, raw or form-encoded", async () => {
+    const refreshToken = "1//0g+abc/def=x y";
+    const clientSecret = "s3cr*t&=";
+    token.cfg.mode = "refuse";
+    token.cfg.refusal = {
+      status: 400,
+      type: "application/json",
+      body: (rt, raw) =>
+        JSON.stringify({ error: raw, error_description: `bad grant ${rt}: ${raw}`, message: raw }),
+    };
+    const err = await refreshAccessToken({
+      tokenEndpoint: token.url,
+      clientId: "cid",
+      clientSecret,
+      refreshToken,
+    }).catch((e) => e);
+    token.cfg.mode = "ok";
+    assert.ok(err instanceof OAuthError);
+    const seen = [err.message, err.publicCode || "", err.oauthError || "", ...err.refusals].join("\n");
+    for (const secret of [refreshToken, clientSecret]) {
+      for (const form of [secret, encodeURIComponent(secret), new URLSearchParams({ v: secret }).toString().slice(2)]) {
+        assert.ok(!seen.includes(form), `leaked ${form}`);
+      }
+    }
+  });
+
+  it("reads a dead refresh token from invalid_grant or from the refusal's code or text", () => {
+    const cases = [
+      ["invalid_grant", { oauthError: "invalid_grant", status: 400, refusals: ["Token revoked"] }, true],
+      ["own code, prose", { oauthError: "bad_refresh", status: 400, refusals: ["Invalid refresh token"] }, true],
+      ["code only", { oauthError: "invalid_refresh_token", status: 400 }, true],
+      ["code, reversed", { oauthError: "refresh_token_expired", status: 400 }, true],
+      ["code, expired first", { oauthError: "expired_refresh_token", status: 401 }, true],
+      ["not found", { status: 400, refusals: ["Refresh token not found"] }, true],
+      ["not valid", { status: 400, refusals: ["The refresh token is not valid"] }, true],
+      ["have expired", { status: 400, refusals: ["Refresh tokens have expired"] }, true],
+      ["required", { oauthError: "invalid_request", status: 400, refusals: ["Invalid request: refresh_token is required"] }, false],
+      ["required, own code", { oauthError: "bad", status: 400, refusals: ["Invalid request: refresh_token is required"] }, false],
+      ["scope", { status: 400, refusals: ["Invalid scope requested for this refresh token"] }, false],
+      ["client", { status: 400, refusals: ["Invalid client; cannot exchange refresh token"] }, false],
+      ["client secret", { oauthError: "invalid_client", status: 400, refusals: ["Client secret is invalid for refresh token requests"] }, false],
+      ["unauthorized_client", { oauthError: "unauthorized_client", status: 400, refusals: ["Invalid refresh token"] }, false],
+      ["5xx", { status: 503, refusals: ["Invalid refresh token"] }, false],
+      ["transport", {}, false],
+      ["split across fields", { oauthError: "invalid", status: 400, refusals: ["invalid", "Refresh token is required"] }, false],
+      ["no longer valid", { status: 400, refusals: ["The refresh token is no longer valid"] }, true],
+      ["already used", { status: 400, refusals: ["Refresh token has already been used"] }, true],
+      ["does not exist", { status: 400, refusals: ["refresh token does not exist"] }, true],
+      ["2xx with a dead-token code", { oauthError: "invalid_refresh_token", status: 200 }, true],
+      ["2xx with invalid_client", { oauthError: "invalid_client", status: 200, refusals: ["Invalid refresh token"] }, false],
+      ["2xx with another error", { oauthError: "ratelimited", status: 200 }, false],
+      ["3xx", { status: 302, refusals: ["Invalid refresh token"] }, false],
+      ["GitHub bad_refresh_token", { oauthError: "bad_refresh_token", status: 200 }, true],
+      ["GitHub prose", { status: 200, refusals: ["The refresh token passed is incorrect or expired."] }, true],
+      ["403 with a dead-token code", { oauthError: "invalid_refresh_token", status: 403 }, true],
+      ["403 with invalid_client", { oauthError: "invalid_client", status: 403, refusals: ["Invalid refresh token"] }, false],
+      ["request fault", { status: 400, refusals: ["Invalid refresh token request: client_id is required"] }, false],
+      ["client fault", { status: 400, refusals: ["The refresh token is invalid for this client"] }, false],
+      ["code then request", { oauthError: "invalid_refresh_token_request", status: 400 }, false],
+    ];
+    for (const [name, opts, dead] of cases) {
+      assert.equal(isDeadRefreshToken(new OAuthError("Token refresh failed", opts)), dead, name);
+    }
+    assert.equal(isDeadRefreshToken(new Error("Invalid refresh token")), false);
   });
 });
 
@@ -219,6 +295,42 @@ describe("oauth2 credential through the proxy", () => {
     assert.equal(JSON.parse(r.body).error, "oauth_refresh_token_invalid");
     token.cfg.mode = "ok";
   });
+
+  const refusals = [
+    ["own code + description", 400, "application/json", '{"error":"bad_refresh","error_description":"Invalid refresh token"}', 401],
+    ["prose as the code", 400, "application/json", '{"error":"Invalid refresh token"}', 401],
+    ["dead-token code alone", 400, "application/json", '{"error":"invalid_refresh_token"}', 401],
+    ["message field", 400, "application/json", '{"message":"Invalid refresh token"}', 401],
+    ["plain text", 400, "text/plain", "Invalid refresh token", 401],
+    ["invalid_client naming the refresh token", 400, "application/json", '{"error":"invalid_client","error_description":"Client secret is invalid for refresh token requests"}', 502],
+    ["object error", 400, "application/json", '{"error":{"code":7}}', 502],
+    ["503", 503, "text/plain", "Service Unavailable", 502],
+    ["split across fields", 400, "application/json", '{"error":"invalid","message":"Refresh token is required"}', 502],
+    ["nested error object", 400, "application/json", '{"error":{"code":"x","message":"Refresh token is no longer valid"}}', 401],
+    ["token echoed in a dead refusal", 400, "application/json", (rt) => JSON.stringify({ error: rt, error_description: `Invalid refresh token ${rt}` }), 401],
+    ["200 with ok:false and a dead-token code", 200, "application/json", '{"ok":false,"error":"invalid_refresh_token"}', 401],
+    ["200 with ok:false and another error", 200, "application/json", '{"ok":false,"error":"ratelimited"}', 502],
+    ["token echoed in a fault", 400, "application/json", (rt) => JSON.stringify({ error: "server_error", error_description: `no grant for ${rt}` }), 502],
+    ["GitHub 200 bad_refresh_token", 200, "application/json", '{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}', 401],
+    ["403 with a dead-token code", 403, "application/json", '{"error":"invalid_refresh_token"}', 401],
+    ["request fault naming the refresh token", 400, "text/plain", "Invalid refresh token request: client_id is required", 502],
+    ["client fault naming the refresh token", 400, "application/json", '{"error_description":"The refresh token is invalid for this client"}', 502],
+  ];
+  for (const [name, status, type, body, want] of refusals) {
+    it(`refusal: ${name} → ${want}`, async () => {
+      token.cfg.mode = "refuse";
+      token.cfg.refusal = { status, type, body };
+      clock += 3600 * 1000 + 1;
+      const r = await callProxy({ port: proxyPort, path: `/gmail/${upstream.host}/v1/messages` });
+      assert.equal(r.status, want);
+      const answer = JSON.parse(r.body);
+      assert.equal(answer.error, want === 401 ? "oauth_refresh_token_invalid" : "oauth_refresh_failed");
+      assert.doesNotMatch(answer.message, /\[object Object\]/);
+      const sent = token.stats.lastBody.get("refresh_token");
+      assert.ok(!r.body.includes(sent), "the answer never carries the refresh token");
+      token.cfg.mode = "ok";
+    });
+  }
 });
 
 describe("loadOauthSecretsFile (unit)", () => {

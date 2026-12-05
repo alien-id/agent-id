@@ -15,11 +15,16 @@ import http from "node:http";
 import https from "node:https";
 
 export class OAuthError extends Error {
-  constructor(message, { oauthError = null, status = null } = {}) {
+  constructor(message, { oauthError = null, status = null, refusals = null, publicCode = null } = {}) {
     super(message);
     this.name = "OAuthError";
     this.oauthError = oauthError; // RFC 6749 §5.2 error code, e.g. "invalid_grant"
     this.status = status; // HTTP status from the token endpoint, if any
+    // The endpoint's refusal fields, each bounded and redacted; read by
+    // isDeadRefreshToken only.
+    this.refusals = refusals;
+    // `oauthError` when it is safe to show: redacted and shaped like a code.
+    this.publicCode = publicCode;
   }
 }
 
@@ -63,6 +68,54 @@ function postForm(urlString, formBody) {
   });
 }
 
+// Standard codes for a fault of the client or the request, never of the token.
+const NOT_A_DEAD_TOKEN = new Set([
+  "invalid_client",
+  "invalid_request",
+  "invalid_scope",
+  "unauthorized_client",
+  "unsupported_grant_type",
+]);
+
+// Some token endpoints refuse a dead refresh token with their own code or text
+// instead of `invalid_grant`. `_`, `-` and spaces all separate words, so a code
+// (`invalid_refresh_token`) and prose ("Refresh token not found") read alike.
+// A match followed by "request" or "for this client" is a request or client
+// fault, not a dead token.
+const NOT_THE_TOKEN = String.raw`(?![a-z])(?![\s_-]+(?:requests?|for[\s_-]+(?:this|the|that)[\s_-]+client)(?![a-z]))`;
+const DEAD_REFRESH_TOKEN = [
+  new RegExp(
+    String.raw`(?<![a-z])(invalid|expired|revoked|unknown|bad|incorrect)[\s_-]+refresh[\s_-]?tokens?` + NOT_THE_TOKEN,
+    "i",
+  ),
+  new RegExp(
+    String.raw`(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:passed[\s_-]+)?(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|incorrect|not[\s_-]+valid|not[\s_-]+found|no[\s_-]+longer[\s_-]+valid|already[\s_-]+been[\s_-]+used|does[\s_-]+not[\s_-]+exist)` +
+      NOT_THE_TOKEN,
+    "i",
+  ),
+];
+
+const REFUSAL_MAX = 500;
+const DETAIL_MAX = 200;
+const CODE_SHAPE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * Whether a refresh failure means the refresh token itself is dead, so only
+ * a re-mint helps: `invalid_grant`, or a 400/401/403 whose code or one refusal
+ * field on its own names the refresh token dead. A 2xx whose body carries an
+ * `error` counts as a 400: some token endpoints refuse that way.
+ */
+export function isDeadRefreshToken(err) {
+  if (!(err instanceof OAuthError)) return false;
+  if (err.oauthError === "invalid_grant") return true;
+  if (NOT_A_DEAD_TOKEN.has(err.oauthError)) return false;
+  const refused =
+    err.status === 400 || err.status === 401 || err.status === 403 || (err.status >= 200 && err.status < 300);
+  if (!refused) return false;
+  const fields = [err.oauthError, ...(err.refusals ?? [err.message])];
+  return fields.some((field) => field && DEAD_REFRESH_TOKEN.some((re) => re.test(field)));
+}
+
 /**
  * Exchange a refresh token for a fresh access token (RFC 6749 §6).
  *
@@ -98,9 +151,44 @@ export async function refreshAccessToken({
   }
 
   if (status < 200 || status >= 300 || (parsed && parsed.error)) {
-    const oauthError = parsed?.error || null;
-    const detail = parsed?.error_description || parsed?.error || `HTTP ${status}`;
-    throw new OAuthError(`Token refresh failed: ${detail}`, { oauthError, status });
+    // A refusal can echo what was sent, raw or form-encoded; nothing of it
+    // leaves unredacted.
+    const secrets = [
+      ...new Set(
+        [refreshToken, clientSecret]
+          .filter(Boolean)
+          .flatMap((v) => [v, encodeURIComponent(v), new URLSearchParams({ v }).toString().slice(2)]),
+      ),
+    ].sort((a, b) => b.length - a.length);
+    const redact = (v) => secrets.reduce((out, secret) => out.split(secret).join("[redacted]"), v);
+    const text = (v) => (typeof v === "string" && v ? v : null);
+    const nested = parsed?.error && typeof parsed.error === "object" ? parsed.error : null;
+    const oauthError = text(parsed?.error) || text(nested?.code);
+    const fields =
+      parsed && typeof parsed === "object"
+        ? [
+            oauthError,
+            text(parsed.error_description),
+            text(parsed.message),
+            text(nested?.message),
+            text(nested?.error_description),
+          ]
+        : [text(body)];
+    const refusals = fields.filter(Boolean).map((v) => redact(v).slice(0, REFUSAL_MAX));
+    const code = oauthError && redact(oauthError);
+    const publicCode = code && CODE_SHAPE.test(code) ? code : null;
+    const detail = redact(
+      text(parsed?.error_description) || text(nested?.message) || oauthError || `HTTP ${status}`,
+    ).slice(
+      0,
+      DETAIL_MAX,
+    );
+    throw new OAuthError(`Token refresh failed: ${detail}`, {
+      oauthError: code,
+      status,
+      refusals,
+      publicCode,
+    });
   }
 
   if (!parsed || typeof parsed.access_token !== "string") {
