@@ -197,9 +197,16 @@ request the proxy serves a cached access token, or — when it is missing or wit
 60 s of expiry — POSTs `grant_type=refresh_token` to `tokenEndpoint` (RFC 6749
 §6), caches the result, and injects it as a bearer. Concurrent requests for the
 same credential share one in-flight refresh. A rotated refresh token is written
-back to the vault. `invalid_grant` (refresh token revoked/expired) surfaces as
-`401 oauth_refresh_token_invalid` — re-mint the token; any other token-endpoint
-failure is `502 oauth_refresh_failed`. The agent sees none of this — only the
+back to the vault. A dead refresh token surfaces as
+`401 oauth_refresh_token_invalid` — re-mint the token. Dead means `invalid_grant`,
+or a 400, 401 or 403 (or a 2xx whose body carries an `error`) whose code or one
+refusal field names the refresh token invalid, expired, revoked, incorrect, not
+found or already used (`invalid_refresh_token`, `bad_refresh_token`, "Refresh
+token not found"). The client and request codes (`invalid_client`,
+`invalid_request`, `invalid_scope`, `unauthorized_client`,
+`unsupported_grant_type`) and text that goes on to name a request or the client
+("… refresh token request", "… for this client") never count. Any other
+token-endpoint failure is `502 oauth_refresh_failed`. The agent sees none of this — only the
 credential name in its URL. `tokenEndpoint` must be `https` (loopback allowed for
 local dev). URL-rewrite mode only; the legacy stub path cannot do the async
 refresh. Cached access tokens are zeroed on idle-lock.

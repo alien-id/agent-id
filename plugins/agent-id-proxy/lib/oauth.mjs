@@ -80,9 +80,19 @@ const NOT_A_DEAD_TOKEN = new Set([
 // Some token endpoints refuse a dead refresh token with their own code or text
 // instead of `invalid_grant`. `_`, `-` and spaces all separate words, so a code
 // (`invalid_refresh_token`) and prose ("Refresh token not found") read alike.
+// A match followed by "request" or "for this client" is a request or client
+// fault, not a dead token.
+const NOT_THE_TOKEN = String.raw`(?![a-z])(?![\s_-]+(?:requests?|for[\s_-]+(?:this|the|that)[\s_-]+client)(?![a-z]))`;
 const DEAD_REFRESH_TOKEN = [
-  /(?<![a-z])(invalid|expired|revoked|unknown)[\s_-]+refresh[\s_-]?tokens?(?![a-z])/i,
-  /(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|not[\s_-]+valid|not[\s_-]+found|no[\s_-]+longer[\s_-]+valid|already[\s_-]+been[\s_-]+used|does[\s_-]+not[\s_-]+exist)(?![a-z])/i,
+  new RegExp(
+    String.raw`(?<![a-z])(invalid|expired|revoked|unknown|bad|incorrect)[\s_-]+refresh[\s_-]?tokens?` + NOT_THE_TOKEN,
+    "i",
+  ),
+  new RegExp(
+    String.raw`(?<![a-z])refresh[\s_-]?tokens?[\s_-]+(?:passed[\s_-]+)?(?:(?:is|was|has|have|are)[\s_-]+(?:been[\s_-]+)?)?(?:invalid|expired|revoked|incorrect|not[\s_-]+valid|not[\s_-]+found|no[\s_-]+longer[\s_-]+valid|already[\s_-]+been[\s_-]+used|does[\s_-]+not[\s_-]+exist)` +
+      NOT_THE_TOKEN,
+    "i",
+  ),
 ];
 
 const REFUSAL_MAX = 500;
@@ -91,7 +101,7 @@ const CODE_SHAPE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /**
  * Whether a refresh failure means the refresh token itself is dead, so only
- * a re-mint helps: `invalid_grant`, or a 400/401 whose code or one refusal
+ * a re-mint helps: `invalid_grant`, or a 400/401/403 whose code or one refusal
  * field on its own names the refresh token dead. A 2xx whose body carries an
  * `error` counts as a 400: some token endpoints refuse that way.
  */
@@ -99,7 +109,8 @@ export function isDeadRefreshToken(err) {
   if (!(err instanceof OAuthError)) return false;
   if (err.oauthError === "invalid_grant") return true;
   if (NOT_A_DEAD_TOKEN.has(err.oauthError)) return false;
-  const refused = err.status === 400 || err.status === 401 || (err.status >= 200 && err.status < 300);
+  const refused =
+    err.status === 400 || err.status === 401 || err.status === 403 || (err.status >= 200 && err.status < 300);
   if (!refused) return false;
   const fields = [err.oauthError, ...(err.refusals ?? [err.message])];
   return fields.some((field) => field && DEAD_REFRESH_TOKEN.some((re) => re.test(field)));
@@ -173,7 +184,7 @@ export async function refreshAccessToken({
       DETAIL_MAX,
     );
     throw new OAuthError(`Token refresh failed: ${detail}`, {
-      oauthError,
+      oauthError: code,
       status,
       refusals,
       publicCode,
