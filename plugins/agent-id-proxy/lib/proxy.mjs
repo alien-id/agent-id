@@ -37,7 +37,7 @@ import {
   createControlServer,
   createPendingRegistry,
 } from "./control.mjs";
-import { OAuthError, refreshAccessToken } from "./oauth.mjs";
+import { isDeadRefreshToken, refreshAccessToken } from "./oauth.mjs";
 import { blockedAddressReason, makeUpstreamLookup } from "./ssrf.mjs";
 import { signSolanaRpcBody } from "@alien-id/agent-id-core/lib/solana.mjs";
 import { answerEvmWalletRpc, signEvmRpcBody } from "@alien-id/agent-id-core/lib/evm.mjs";
@@ -723,12 +723,12 @@ export function createProxy({
             scope: cred.scope || null,
           });
         } catch (err) {
-          // invalid_grant means the refresh token is revoked/expired → the owner
-          // must re-mint it; surface 401. Anything else is an upstream fault → 502.
-          const isAuth = err instanceof OAuthError && err.oauthError === "invalid_grant";
+          // A dead refresh token → the owner must re-mint it; surface 401.
+          // Anything else is an upstream fault → 502.
+          const isAuth = isDeadRefreshToken(err);
           const e = new Error(
             isAuth
-              ? `oauth2 credential '${cred.name}' refresh token rejected (invalid_grant) — re-mint it`
+              ? `oauth2 credential '${cred.name}' refresh token rejected (${err.publicCode || `HTTP ${err.status}`}) — re-mint it`
               : `oauth2 credential '${cred.name}' refresh failed: ${err.message}`,
           );
           e.code = isAuth ? "oauth_refresh_token_invalid" : "oauth_refresh_failed";

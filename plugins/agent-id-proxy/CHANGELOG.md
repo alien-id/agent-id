@@ -60,3 +60,24 @@ publishes it and cannot generate this file. Notable changes are recorded here by
   (no second decrypted copy in the heap) and its cached OAuth refresh tokens are
   dropped so a re-authorized credential's new refresh token wins, while still-valid
   access tokens are kept — a reopen costs no extra token-endpoint round trips.
+
+### Patch Changes
+
+- An oauth2 refresh refused because the refresh token is dead now surfaces as
+  401 `oauth_refresh_token_invalid` even when the token endpoint uses its own
+  error code instead of `invalid_grant`: a 400, 401 or 403 whose code, or one
+  refusal field on its own (`error`, `error_description`, `message` or a
+  plain-text body), names the refresh token invalid, expired, revoked,
+  incorrect, not valid, not found, no longer valid, already used or nonexistent
+  counts too (`invalid_refresh_token`, GitHub's `bad_refresh_token`, "Refresh
+  token not found"), unless the text goes on to name a request or the client
+  ("Invalid refresh token request", "… invalid for this client"); a nested `error`
+  object's `code` and `message` are read as well. `invalid_client`, `invalid_request`, `invalid_scope`,
+  `unauthorized_client`, `unsupported_grant_type` and 5xx answers stay 502
+  `oauth_refresh_failed`. A 2xx whose body carries an `error`
+  (`{"ok":false,"error":"invalid_refresh_token"}`) is read like a 400.
+- A refresh failure never echoes the refresh token or client secret back:
+  both, raw and form-encoded, are redacted from the provider's refusal before any of it reaches the
+  answer, the detail is capped at 200 characters, and the provider's code is
+  named in the 401 message only when it is shaped like a code. A non-string
+  `error` is no longer printed as `[object Object]`.
