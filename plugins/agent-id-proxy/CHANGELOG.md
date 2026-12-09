@@ -67,3 +67,16 @@ publishes it and cannot generate this file. Notable changes are recorded here by
   answer, the detail is capped at 200 characters, and the provider's code is
   named in the 401 message only when it is shaped like a code. A non-string
   `error` is no longer printed as `[object Object]`.
+- A client that hangs up no longer leaves its upstream call running. When the
+  client closes its connection before the answer is fully written — before the
+  upstream's head arrives, while the body (an event stream included) is
+  streaming, or while its own request body is uploading — the proxy aborts the
+  upstream request and frees its socket at once, instead of holding it until
+  the upstream answers. A request whose client left while it waited (an unlock,
+  consent, an oauth2 refresh, a buffered body) is never sent upstream, and a
+  CONNECT whose client left while the vault reopened or the target was being
+  dialed never opens or keeps the upstream connection, and a CONNECT client
+  that resets its connection during that wait no longer crashes the proxy with
+  an unhandled `ECONNRESET`. The access log records
+  such a request once, with `error: "client_left"` and the upstream's status,
+  or 499 when no answer had begun. A client that stays sees no change.
