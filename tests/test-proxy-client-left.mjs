@@ -46,8 +46,11 @@ function startSlowUpstream() {
   const calls = [];
   const tcp = { connections: 0 };
   const server = http.createServer((req, res) => {
-    const call = { path: req.url, method: req.method, aborted: false, abortedAt: null, body: "" };
+    const call = { path: req.url, method: req.method, aborted: false, abortedAt: null, answered: false, body: "" };
     calls.push(call);
+    res.on("finish", () => {
+      call.answered = true;
+    });
     res.on("close", () => {
       if (res.writableFinished) return;
       call.aborted = true;
@@ -217,6 +220,29 @@ describe("a client that leaves a forwarded request", () => {
 
     const aborted = await waitFor(() => call.aborted, ABORT_BOUND_MS);
     assert.ok(aborted, `the upstream upload was not aborted within ${ABORT_BOUND_MS} ms`);
+  });
+
+  it("logs a leave when the upstream answered in full but the client left before getting it", async () => {
+    // A socket whose writes never complete holds every byte the proxy sends, as
+    // one to a client that stopped reading does once the kernel's buffers fill.
+    proxy.server.once("connection", (socket) => {
+      socket._write = socket._writev = () => {};
+    });
+    const { req } = startRequest({ port, path: `/slow/${upstream.host}/quick/unsent` });
+    req.on("error", () => {});
+    req.end();
+    const call = await waitFor(() => upstream.calls.find((c) => c.path === "/quick/unsent"), 2000);
+    assert.ok(call, "the upstream received the request");
+    assert.ok(await waitFor(() => call.answered, 2000), "the upstream answered in full");
+    await sleep(100);
+
+    // Closing with bytes unread resets the connection.
+    req.socket.resetAndDestroy();
+
+    const line = await waitFor(async () => forwardLine(await readLog(logPath), "/quick/unsent"), 1000);
+    assert.ok(line, "the request was logged");
+    assert.equal(line.status, 200);
+    assert.equal(line.error, "client_left");
   });
 
   it("a client that stays gets the whole answer, on a connection it keeps reusing", async () => {

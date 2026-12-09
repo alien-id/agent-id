@@ -1040,12 +1040,12 @@ export function createProxy({
     upstreamReq.on("close", untrackUpstreamReq);
 
     // The client hung up before its answer was fully written — before the
-    // upstream's head, while the body streams, or mid-upload. The upstream
-    // must see the leave too: abort its request and free the socket.
+    // upstream's head, mid-stream, mid-upload, or with the answer still buffered
+    // here. The upstream must see the leave too: abort its request.
     let clientLeft = false;
     let upstreamRes = null;
     res.on("close", () => {
-      if (res.writableFinished || upstreamRes?.complete) return;
+      if (res.writableFinished) return;
       clientLeft = true;
       upstreamReq.destroy();
       logForward(upstreamRes ? upstreamRes.statusCode : CLIENT_LEFT_STATUS, "client_left");
@@ -1074,7 +1074,7 @@ export function createProxy({
         bytesOut += chunk.length;
       });
       upstreamRes.pipe(res);
-      upstreamRes.on("end", () => logForward(upstreamRes.statusCode));
+      res.on("finish", () => logForward(upstreamRes.statusCode));
     });
 
     if (bodyOverride != null) {
