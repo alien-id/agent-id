@@ -3,7 +3,7 @@
 This package is `private` and listed in `.changeset/ignore`, so changesets never versions or
 publishes it and cannot generate this file. Notable changes are recorded here by hand.
 
-## Unreleased
+## 7.2.0
 
 ### Minor Changes
 
