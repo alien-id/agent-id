@@ -568,7 +568,33 @@ function validatePersonalFields(rec) {
   }
 }
 
+// A card held for its security code alone: a website that keeps the number asks
+// only for the code, so the last four name the card and the code is all there is
+// to type. The owner completes it into a whole card on the same secure form.
+export function isCodeOnlyCard(rec) {
+  return rec?.type === "card" && !rec.cardNumber && typeof rec.cardLast4 === "string";
+}
+
+function validateCodeOnlyCard(rec) {
+  if (!/^\d{4}$/.test(rec.cardLast4)) {
+    throw new Error(`Credential ${rec.name}: cardLast4 must be four digits`);
+  }
+  if (!/^\d{3,4}$/.test(rec.cardSecurityCode ?? "")) {
+    throw new Error(`Credential ${rec.name}: cardSecurityCode must be 3 or 4 digits`);
+  }
+  for (const field of ["cardExpiry", "cardholderName"]) {
+    if (rec[field]) {
+      throw new Error(`Credential ${rec.name}: ${field} belongs to a whole card, with its number`);
+    }
+  }
+  validateCardBilling(rec);
+}
+
 function validateCardFields(rec) {
+  if (isCodeOnlyCard(rec)) return validateCodeOnlyCard(rec);
+  if (rec.cardLast4 != null) {
+    throw new Error(`Credential ${rec.name}: cardLast4 is stored only without the number`);
+  }
   requireNonEmpty(rec, CARD_FIELDS);
   const number = rec.cardNumber;
   if (!/^\d{12,19}$/.test(number)) {
@@ -588,6 +614,7 @@ function validateCardFields(rec) {
 // number that may leave the vault — everything that renders a card to a human
 // (the approval card, `list`, `show`) reads this and never the record.
 export function cardLast4(rec) {
+  if (isCodeOnlyCard(rec)) return rec.cardLast4;
   return typeof rec?.cardNumber === "string" ? rec.cardNumber.slice(-4) : "";
 }
 
@@ -948,6 +975,8 @@ export function listMetadata(payload) {
     // card: the last four, so an approval card can name which instrument is
     // about to be charged. The only part of a number that leaves the vault.
     ...(c.type === "card" ? { cardLast4: cardLast4(c) } : {}),
+    // The code alone, so a caller can tell it cannot fill a whole card form.
+    ...(isCodeOnlyCard(c) ? { codeOnly: true } : {}),
     // personal: what it is and which fields it holds, names only, so a caller can
     // tell a stored phone number is there without opening the record.
     ...(c.type === "personal" ? { kind: c.kind, fields: Object.keys(c.fields || {}) } : {}),

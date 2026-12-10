@@ -89,6 +89,7 @@ import {
   PERSONAL_KINDS,
   personalKind,
   SECRET_FIELDS,
+  isCodeOnlyCard,
   isTransient,
   isTypedDataRelaxation,
   validateRecord,
@@ -343,6 +344,8 @@ function formDescription({
   domains,
   access,
   passwordless,
+  codeOnly,
+  complete,
 }) {
   // A card gets its own sentence, and skips the `ro` grant below, because that
   // grant reads here as the opposite of what it means. On a login it says the agent
@@ -355,10 +358,19 @@ function formDescription({
     const kept = saveToVaultBoxEnabled()
       ? " Turn off Save to vault to use it for this purchase only."
       : "";
-    return (
-      "A payment card for the agent to pay with. It asks you to approve every " +
-      `payment before using it — the amount and the site, every time.${kept}`
-    );
+    const approval =
+      "It asks you to approve every payment before using it — the amount and the site, " +
+      `every time.${kept}`;
+    if (codeOnly) {
+      return `The security code of your card ending ${codeOnly}, for the agent to pay with. ${approval}`;
+    }
+    if (complete) {
+      return (
+        `Your card ending ${complete}, for the agent to pay with. Its security code is ` +
+        `already saved: leave that box empty unless the code changed. ${approval}`
+      );
+    }
+    return `A payment card for the agent to pay with. ${approval}`;
   }
   // The part of the name after the first dot says whose it is (`passport.anna`),
   // and with two travellers that is the one thing the owner cannot otherwise tell.
@@ -464,6 +476,13 @@ function formFieldsForType(type, flags) {
         ...(saveToVaultBoxEnabled() ? [SAVE_TO_VAULT_FIELD] : []),
       ];
     case "card":
+      // A website that keeps the card asks for its code alone, so the form does too.
+      if (flags["code-only"]) {
+        return [
+          { name: "cardSecurityCode", label: "Security code" },
+          ...(saveToVaultBoxEnabled() ? [SAVE_CARD_FIELD] : []),
+        ];
+      }
       return [
         // These four names are a wire contract, not labels: the secure-input
         // envelope carries no field type, so the name a value is sealed under is
@@ -476,7 +495,11 @@ function formFieldsForType(type, flags) {
         // masked number cannot be read back and checked.
         { name: "cardNumber", label: "Card number", secret: false },
         { name: "cardExpiry", label: "Expiry (MM/YY)", secret: false },
-        { name: "cardSecurityCode", label: "Security code" },
+        // The code a code-only card already holds stays in the vault: the box is
+        // shown as answered, and only a changed code is typed.
+        flags.complete
+          ? { name: "cardSecurityCode", label: "Security code", required: false, placeholder: "Saved" }
+          : { name: "cardSecurityCode", label: "Security code" },
         { name: "cardholderName", label: "Name on card", secret: false },
         // The same box the login form offers, and for the same reason: whether
         // the record outlives the thing it was typed for is the owner's to say.
@@ -776,6 +799,40 @@ async function takenNameRefusalBeforeForm(flags, name) {
   }
 }
 
+// The refusal a card's two shorter forms give for the record under `name`, or null:
+// the code alone is never stored over a whole card, and only a code-only card of
+// those last four is completed.
+function cardFormRefusal(existing, flags, name) {
+  if (flags["code-only"] != null && existing?.type === "card" && !isCodeOnlyCard(existing)) {
+    return `'${name}' already holds a whole card, security code included; nothing was stored.`;
+  }
+  if (flags.complete != null) {
+    if (!isCodeOnlyCard(existing) || existing.cardLast4 !== String(flags.complete)) {
+      return (
+        `--complete ${flags.complete} completes a card stored for its security code alone, ` +
+        `and '${name}' is not that card; nothing was stored.`
+      );
+    }
+  }
+  return null;
+}
+
+// Before the form, for the reason `takenNameRefusalBeforeForm` is.
+async function cardFormRefusalBeforeForm(flags, name) {
+  if (flags["code-only"] == null && flags.complete == null) return null;
+  let vault = null;
+  try {
+    vault = await openWithFlags(flags, { allowPrompt: false });
+  } catch {
+    return null;
+  }
+  try {
+    return cardFormRefusal(vault.get(name), flags, name);
+  } finally {
+    vault.lock();
+  }
+}
+
 async function cmdAdd(flags) {
   const name = flags.name;
   const type = flags.type;
@@ -833,6 +890,15 @@ async function cmdAdd(flags) {
       `A ${type} record takes no --domains. Where it may be typed is decided by the owner ` +
         "when it is used, not here.",
     );
+  }
+  for (const flag of ["code-only", "complete"]) {
+    if (flags[flag] == null) continue;
+    if (type !== "card" || !/^\d{4}$/.test(String(flags[flag]))) {
+      return outputError(`--${flag} takes a card's last four digits, with --type card`);
+    }
+  }
+  if (flags["code-only"] != null && flags.complete != null) {
+    return outputError("--code-only and --complete are two different forms: pass one");
   }
   // Declaring where a card may be used would be granting oneself a merchant: the
   // owner's per-payment approval is what says where it may go.
@@ -927,6 +993,8 @@ async function cmdAdd(flags) {
         domains,
         access,
         passwordless: flags.passwordless,
+        codeOnly: flags["code-only"],
+        complete: flags.complete,
       }),
       fields: specs,
       label: `enter the "${name}" secret`,
@@ -957,7 +1025,8 @@ async function cmdAdd(flags) {
     } else {
       // A name the add is going to refuse is refused before the owner types the
       // form, not after it.
-      const refusal = await takenNameRefusalBeforeForm(flags, name);
+      const refusal =
+        (await takenNameRefusalBeforeForm(flags, name)) ?? (await cardFormRefusalBeforeForm(flags, name));
       if (refusal) return outputError(refusal);
       try {
         // collectSecret routes through the secure-prompt resolver (browser form →
@@ -1124,9 +1193,34 @@ async function cmdAdd(flags) {
         // both expect, so strip on the way in rather than refuse the owner's
         // typing.
         const digitsOf = (value) => (value || "").replace(/\D/g, "");
+        const cardRefusal = cardFormRefusal(existing, flags, name);
+        if (cardRefusal) return outputError(cardRefusal);
+        record.cardSecurityCode = digitsOf(formValues.cardSecurityCode);
+        if (flags["code-only"] != null) {
+          record.cardLast4 = String(flags["code-only"]);
+          record.access = "ro";
+          break;
+        }
         record.cardNumber = digitsOf(formValues.cardNumber);
         record.cardExpiry = digitsOf(formValues.cardExpiry);
-        record.cardSecurityCode = digitsOf(formValues.cardSecurityCode);
+        // The saved code is that card's and no other's: a number ending otherwise
+        // is another card, whose code has to be typed.
+        if (flags.complete != null && !record.cardSecurityCode) {
+          if (!record.cardNumber.endsWith(existing.cardLast4)) {
+            return outputError(
+              `The saved security code belongs to the card ending ${existing.cardLast4}, and ` +
+                "the number typed is another card's: type that card's security code too. " +
+                "Nothing was stored.",
+            );
+          }
+          record.cardSecurityCode = existing.cardSecurityCode;
+        }
+        // The address the code-only card was billed to is the same card's.
+        if (flags.complete != null) {
+          for (const field of ["billingAddress", ...ADDRESS_FIELDS]) {
+            if (existing[field] != null) record[field] = existing[field];
+          }
+        }
         record.cardholderName = formValues.cardholderName || "";
         // A read of this record is a complete card-not-present instrument, so it
         // never comes back out: `ro` makes it access-restricted, which is what
@@ -1238,6 +1332,8 @@ async function cmdAdd(flags) {
       ...(stored.type === "personal"
         ? { kind: stored.kind, fields: Object.keys(stored.fields) }
         : {}),
+      ...(stored.type === "card" ? { cardLast4: cardLast4(stored) } : {}),
+      ...(isCodeOnlyCard(stored) ? { codeOnly: true } : {}),
       ...(typeof stored.confirm === "boolean" ? { confirm: stored.confirm } : {}),
       ...(transient
         ? {
@@ -3049,6 +3145,10 @@ function printHelp() {
       "      --type personal --kind K --form   the owner's own details, typed by the owner:",
       `               K is one of ${Object.keys(PERSONAL_KINDS).join(", ")}`,
       "      --type address --form   an address of its own, not tied to a card",
+      "      --type card --form --code-only NNNN   only the security code of the card",
+      "               ending NNNN, for a website that keeps the card and asks for its code",
+      "      --type card --form --complete NNNN   the whole card for that record: the",
+      "               saved code stays unless the owner types another",
       "      --if-absent   refuse a name that is taken; nothing is stored",
       "      --expect-kind K   replace only the personal record of kind K under this",
       "               name (needs --type personal --kind K); refuse anything else",
