@@ -1,5 +1,12 @@
 # @alien-id/agent-id-mcp
 
+## 7.3.13
+
+### Patch Changes
+
+- Updated dependencies [[`561c2fc`](https://github.com/alien-id/agent-id/commit/561c2fcdfac71b4bf7904468b7b26d3aeed7da7e)]:
+  - @alien-id/agent-id-vault@7.16.0
+
 ## 7.3.12
 
 ### Patch Changes
