@@ -134,6 +134,11 @@ function structuredError(res, status, body) {
 export const DEFAULT_IDLE_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 const IDLE_TICK_MS = 60 * 1000;
 
+// The status an access-log line records when the client left before any
+// upstream answer arrived — there is none to record. 499 is the common
+// convention for "client closed the request".
+const CLIENT_LEFT_STATUS = 499;
+
 // Coalescing window for rejected-request logging (see logAuthFailure).
 const AUTH_FAIL_LOG_WINDOW_MS = 60 * 1000;
 
@@ -961,6 +966,33 @@ export function createProxy({
     let bytesIn = 0;
     let bytesOut = 0;
 
+    // One access-log line per forwarded request, whichever way it ends — an
+    // answer, an upstream failure, or the client leaving first.
+    let logged = false;
+    const logForward = (status, error = null) => {
+      if (logged) return;
+      logged = true;
+      logAccess({
+        method: req.method,
+        host: logHost,
+        path: logPath,
+        status,
+        credentials: credentialNames,
+        bytesIn,
+        bytesOut,
+        durationMs: Date.now() - start,
+        ...(error ? { error } : {}),
+      });
+    };
+
+    // The request may have waited for an unlock, consent, a token refresh or
+    // its own body before reaching this point, and the client may have given up
+    // meanwhile. An upstream call opened now would act for nobody.
+    if (res.destroyed) {
+      logForward(CLIENT_LEFT_STATUS, "client_left");
+      return;
+    }
+
     // SSRF guard, layer 1: a literal-IP upstream is checked synchronously, since
     // Node skips `lookup` for IP literals (so the connect-time guard below only
     // covers hostnames / DNS rebinding). 169.254.169.254 et al. are refused here.
@@ -1007,9 +1039,23 @@ export function createProxy({
     upstreamReq.on("error", untrackUpstreamReq);
     upstreamReq.on("close", untrackUpstreamReq);
 
+    // The client hung up before its answer was fully written — before the
+    // upstream's head, mid-stream, mid-upload, or with the answer still buffered
+    // here. The upstream must see the leave too: abort its request.
+    let clientLeft = false;
+    let upstreamRes = null;
+    res.on("close", () => {
+      if (res.writableFinished) return;
+      clientLeft = true;
+      upstreamReq.destroy();
+      logForward(upstreamRes ? upstreamRes.statusCode : CLIENT_LEFT_STATUS, "client_left");
+    });
+
     upstreamReq.on("error", (err) => {
+      if (clientLeft) return;
       // SSRF guard rejected the resolved address → 403, not a generic 502.
       const blocked = err.code === "ESSRFBLOCKED";
+      logForward(502, err.code || err.message);
       if (!res.headersSent) {
         if (blocked) {
           structuredError(res, 403, { error: "upstream_blocked", message: err.message });
@@ -1019,37 +1065,16 @@ export function createProxy({
       } else {
         res.destroy();
       }
-      logAccess({
-        method: req.method,
-        host: logHost,
-        path: logPath,
-        status: 502,
-        credentials: credentialNames,
-        bytesIn,
-        bytesOut,
-        durationMs: Date.now() - start,
-        error: err.code || err.message,
-      });
     });
 
-    upstreamReq.on("response", (upstreamRes) => {
+    upstreamReq.on("response", (answer) => {
+      upstreamRes = answer;
       res.writeHead(upstreamRes.statusCode, stripHopByHop(upstreamRes.headers));
       upstreamRes.on("data", (chunk) => {
         bytesOut += chunk.length;
       });
       upstreamRes.pipe(res);
-      upstreamRes.on("end", () => {
-        logAccess({
-          method: req.method,
-          host: logHost,
-          path: logPath,
-          status: upstreamRes.statusCode,
-          credentials: credentialNames,
-          bytesIn,
-          bytesOut,
-          durationMs: Date.now() - start,
-        });
-      });
+      res.on("finish", () => logForward(upstreamRes.statusCode));
     });
 
     if (bodyOverride != null) {
@@ -1536,6 +1561,10 @@ export function createProxy({
 
   async function handleConnect(req, clientSocket, head) {
     const start = Date.now();
+    // The server stops watching a CONNECT socket once it hands it over, and a
+    // reopen below can wait a while: a client resetting meanwhile must be a
+    // leave seen at the dial, not an unhandled error that ends the process.
+    clientSocket.on("error", () => {});
 
     if (!authOk(req)) {
       logAuthFailure({ method: "CONNECT" });
@@ -1596,9 +1625,46 @@ export function createProxy({
       return;
     }
 
+    const logClientLeft = () =>
+      logAccess({
+        method: "CONNECT",
+        host,
+        path: null,
+        status: CLIENT_LEFT_STATUS,
+        credentials: [],
+        durationMs: Date.now() - start,
+        error: "client_left",
+      });
+
+    // The client may have given up during the reopen above; dialing out now
+    // would hold an upstream connection open for nobody.
+    if (clientSocket.destroyed || clientSocket.readableEnded) {
+      clientSocket.destroy();
+      logClientLeft();
+      return;
+    }
+
     touchActivity();
 
+    // Until the tunnel is up no pipe carries the client's leave upstream, so a
+    // hang-up while dialing ends the dial. Once up, a client end is a TCP
+    // half-close the pipes relay as such; only a full close tears down here.
+    const stopWatchingDial = () => {
+      clientSocket.off("end", leftWhileDialing);
+      clientSocket.off("close", leftWhileDialing);
+    };
+    const leftWhileDialing = () => {
+      stopWatchingDial();
+      clientSocket.destroy();
+      upstream.destroy();
+      logClientLeft();
+    };
+    clientSocket.once("end", leftWhileDialing);
+    clientSocket.once("close", leftWhileDialing);
+
     const upstream = net.connect({ host, port, lookup: upstreamLookup }, () => {
+      stopWatchingDial();
+      clientSocket.on("close", () => upstream.destroy());
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length) upstream.write(head);
       upstream.pipe(clientSocket);
@@ -1617,6 +1683,7 @@ export function createProxy({
     });
 
     upstream.on("error", (err) => {
+      stopWatchingDial();
       // The connect-time lookup rejected a resolved address → the same 403 the
       // literal check gives, not a generic 502.
       const blocked = err.code === "ESSRFBLOCKED";
