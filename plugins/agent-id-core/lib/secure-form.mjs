@@ -268,6 +268,14 @@ const FIT_SCRIPT = `<script>onload=function(){try{var c=document.querySelector('
 const DEFAULT_SECURITY =
   "Encrypted with <code>AES-256-GCM</code>; never shown to the agent.";
 
+// What a non-secret text box starts with: its `default`. A secret box never
+// carries one into the page.
+function startValue(f) {
+  return f.secret === false && typeof f.default === "string" && f.default !== ""
+    ? ` value="${htmlEscape(f.default)}"`
+    : "";
+}
+
 function renderForm({ token, title, description, fields, security, submitLabel, webauthn }) {
   let inner;
   if (webauthn) {
@@ -294,7 +302,7 @@ function renderForm({ token, title, description, fields, security, submitLabel, 
         }
         const input = f.multiline
           ? `<textarea id="${id}" name="${id}" rows="5" ${req} ${ph} autocomplete="off"></textarea>`
-          : `<input id="${id}" name="${id}" type="${f.secret === false ? "text" : "password"}" ${req} ${ph} autocomplete="off" autocapitalize="off" spellcheck="false">`;
+          : `<input id="${id}" name="${id}" type="${f.secret === false ? "text" : "password"}" ${req} ${ph}${startValue(f)} autocomplete="off" autocapitalize="off" spellcheck="false">`;
         const opt = f.required === false ? ' <span class="opt">(optional)</span>' : "";
         return `<label for="${id}">${label}${opt}</label>${input}`;
       })

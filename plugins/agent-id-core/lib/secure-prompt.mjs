@@ -25,7 +25,8 @@
 //              kind?="text"|"checkbox", default? }]
 //   A checkbox field answers with the string "true" / "false"; `default` is its
 //   initial state in the same domain. A host that never rendered the box sends
-//   nothing, and the caller reads absence as its default.
+//   nothing, and the caller reads absence as its default. On a non-secret text
+//   field `default` is the value the box starts with, which the human may change.
 //
 // resolveSecurePrompt() picks the first available provider whose capabilities
 // satisfy the spec, in order: hosted → …extraProviders (e.g. mobile) → browser → tty.

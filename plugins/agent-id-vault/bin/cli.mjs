@@ -396,6 +396,11 @@ function formDescription({
 }
 
 
+// `--username` with a value, trimmed; a bare `--username` parses as `true`.
+function loginUsernameDefault(flags) {
+  return typeof flags.username === "string" ? flags.username.trim() : "";
+}
+
 function formFieldsForType(type, flags) {
   switch (type) {
     case "bearer":
@@ -450,6 +455,9 @@ function formFieldsForType(type, flags) {
             ? "Email or phone number"
             : "Username / email",
           secret: false,
+          // The identifier the agent already knows (`--username`): the box
+          // starts with it, and the owner keeps it or types another.
+          ...(loginUsernameDefault(flags) ? { default: loginUsernameDefault(flags) } : {}),
         },
         // A passwordless site has none to store — the only secret is the code that
         // arrives out of band, collected at sign-in time rather than here. That

@@ -1187,3 +1187,68 @@ test("set-login-url refuses a URL the parser rejects, rather than storing it", a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ─── the identifier the agent already knows starts the card ──────────────────────
+
+// The agent had the owner's email and the card still asked for it from scratch:
+// `--username` beside `--form` was read only when there was no form at all.
+test("add --type login --form --username starts the card's username box with it", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "vault-username-default-"));
+  let spec = null;
+  const sock = path.join(os.tmpdir(), `vault-username-${process.pid}-${Date.now()}.sock`);
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      spec = JSON.parse(body);
+      const username = spec.fields.find((f) => f.name === "username");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ values: { username: username.default, password: "pw-typed-by-owner" } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(sock, resolve));
+  try {
+    const privateKeyPem = await makeVault(dir);
+    const child = spawn(
+      "node",
+      [
+        CLI, "add", "--name", "evisa", "--type", "login",
+        "--login-url", "https://www.evisa.example.com/sign-in",
+        "--username", " owner@example.com ",
+        "--form", "--state-dir", dir,
+      ],
+      { env: { ...process.env, AGENT_ID_SECURE_PROMPT: "hosted", AGENT_ID_SECURE_PROMPT_SOCK: sock } },
+    );
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    const code = await new Promise((r) => child.on("exit", r));
+    assert.equal(code, 0, `CLI failed: ${stderr}`);
+
+    const username = spec.fields.find((f) => f.name === "username");
+    assert.equal(username.default, "owner@example.com");
+    assert.equal(username.secret, false);
+    assert.equal(spec.fields.find((f) => f.name === "password").default, undefined);
+
+    const vault = await openVault({ stateDir: dir, privateKeyPem });
+    assert.equal(vault.get("evisa").username, "owner@example.com");
+    vault.lock();
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("form-spec carries --username as the username's default, and nothing for a bare flag", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "vault-formspec-username-"));
+  try {
+    const base = ["form-spec", "--name", "evisa", "--type", "login", "--login-url", "https://www.evisa.example.com/sign-in"];
+    const usernameOf = async (args) =>
+      JSON.parse((await runVaultCli(dir, [...base, ...args])).stdout).spec.fields.find((f) => f.name === "username");
+
+    assert.equal((await usernameOf(["--username", "owner@example.com"])).default, "owner@example.com");
+    assert.ok(!("default" in (await usernameOf([]))), "no identifier, no default");
+    assert.ok(!("default" in (await usernameOf(["--username", "--passwordless"]))), "a bare flag is no identifier");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
