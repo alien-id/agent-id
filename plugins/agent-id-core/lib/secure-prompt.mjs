@@ -101,8 +101,13 @@ export class TtyProvider {
         continue;
       }
       const opt = f.required === false ? " (optional)" : "";
-      const prompt = `  ${label}${opt}: `;
-      values[f.name] = f.secret === false ? this._promptText(prompt) : this._promptSecret(prompt);
+      if (f.secret !== false) {
+        values[f.name] = this._promptSecret(`  ${label}${opt}: `);
+        continue;
+      }
+      const proposed = typeof f.default === "string" ? f.default : "";
+      const answer = this._promptText(`  ${label}${opt}${proposed ? ` [${proposed}]` : ""}: `);
+      values[f.name] = proposed && answer.trim() === "" ? proposed : answer;
     }
     return { values };
   }
