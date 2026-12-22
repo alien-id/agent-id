@@ -25,7 +25,8 @@
 //              kind?="text"|"checkbox", default? }]
 //   A checkbox field answers with the string "true" / "false"; `default` is its
 //   initial state in the same domain. A host that never rendered the box sends
-//   nothing, and the caller reads absence as its default.
+//   nothing, and the caller reads absence as its default. On a non-secret text
+//   field `default` is the value the box starts with, which the human may change.
 //
 // resolveSecurePrompt() picks the first available provider whose capabilities
 // satisfy the spec, in order: hosted → …extraProviders (e.g. mobile) → browser → tty.
@@ -100,8 +101,13 @@ export class TtyProvider {
         continue;
       }
       const opt = f.required === false ? " (optional)" : "";
-      const prompt = `  ${label}${opt}: `;
-      values[f.name] = f.secret === false ? this._promptText(prompt) : this._promptSecret(prompt);
+      if (f.secret !== false) {
+        values[f.name] = this._promptSecret(`  ${label}${opt}: `);
+        continue;
+      }
+      const proposed = typeof f.default === "string" ? f.default : "";
+      const answer = this._promptText(`  ${label}${opt}${proposed ? ` [${proposed}]` : ""}: `);
+      values[f.name] = proposed && answer.trim() === "" ? proposed : answer;
     }
     return { values };
   }

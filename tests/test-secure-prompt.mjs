@@ -179,6 +179,38 @@ test("TtyProvider asks a checkbox as [Y/n] and answers \"true\" / \"false\", emp
   assert.deepEqual((await ask([{ ...box, default: "false" }], "y")).values, { saveToVault: "true" });
 });
 
+test("TtyProvider shows a text field's default in brackets and takes it on an empty answer, never a secret's", async () => {
+  const fields = [
+    { name: "username", label: "Email", secret: false, default: "owner@example.com" },
+    { name: "nickname", label: "Nickname", secret: false },
+    { name: "password", label: "Password", secret: true, default: "proposed" },
+  ];
+  const ask = async (typed) => {
+    const prompts = [];
+    const tty = new TtyProvider({
+      promptText: (p) => {
+        prompts.push(p);
+        return typed;
+      },
+      promptSecret: (p) => {
+        prompts.push(p);
+        return "typed-secret";
+      },
+    });
+    const { values } = await tty.collect({ fields });
+    return { values, prompts };
+  };
+
+  const kept = await ask("");
+  assert.deepEqual(kept.values, { username: "owner@example.com", nickname: "", password: "typed-secret" });
+  assert.equal(kept.prompts[0], "  Email [owner@example.com]: ");
+  assert.equal(kept.prompts[1], "  Nickname: ");
+  assert.equal(kept.prompts[2], "  Password: ");
+
+  const changed = await ask("other@example.com");
+  assert.equal(changed.values.username, "other@example.com");
+});
+
 test("resolver: AGENT_ID_SECURE_PROMPT forces a backend (overriding availability + order)", () => {
   // Forces tty even though a browser is available…
   assert.equal(resolveSecurePrompt({ env: { AGENT_ID_SECURE_PROMPT: "tty" } }).name, "tty");

@@ -94,6 +94,24 @@ test("a checkbox field renders ticked per its default and answers \"true\" / \"f
   assert.deepEqual((await unticked.done).values, { username: "d@example.com", saveToVault: "false" });
 });
 
+test("a non-secret text box starts with its default; a secret box never shows one", async () => {
+  const form = startForm({
+    fields: [
+      { name: "username", secret: false, default: "owner@example.com" },
+      { name: "password", default: "never-on-the-page" },
+    ],
+  });
+  const u = new URL(await form.urlReady);
+  const html = await (await fetch(u)).text();
+  assert.match(html, /<input id="username" name="username" type="text"[^>]*value="owner@example.com"/);
+  assert.doesNotMatch(html, /never-on-the-page/);
+  await fetch(`http://127.0.0.1:${u.port}/submit`, {
+    method: "POST",
+    body: new URLSearchParams({ _token: u.searchParams.get("t"), username: "other@example.com", password: "pw" }),
+  });
+  assert.deepEqual((await form.done).values, { username: "other@example.com", password: "pw" });
+});
+
 test("rejects a submit with the wrong token and keeps waiting (then times out)", async () => {
   const { urlReady, done } = startForm({
     fields: [{ name: "value" }],
