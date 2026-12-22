@@ -302,14 +302,19 @@ carries out trades reads them from `list` and holds itself to them. Never ask
 the owner to send you an address or a limit in the chat to "set it for them":
 there is no command that would take it.
 
-## List, show, remove
+## List, show, remove, rename
 
 ```bash
 node CLI list                     # metadata only; never plaintext
 node CLI show --name github-pat   # plaintext export; prefer the proxy for runtime use
                                   # (sealed/generated records stay redacted)
 node CLI remove --name github-pat
+node CLI rename --name github-pat --to old.github-pat   # refuses a name that is taken
 ```
+
+Every command that writes takes the vault lock and re-reads the vault under it, so
+two writers never undo each other. If another process holds it for 10 s the command
+changes nothing and answers `{"ok": false, "error": "VAULT_BUSY"}`: run it again.
 
 ## Run a command with credentials injected (env var or key file)
 

@@ -52,6 +52,7 @@ import {
   sweepTransient,
   parsePayload,
   removeCredential,
+  renameCredential,
   serializePayload,
   touchLastUsed,
   wipePayload,
@@ -64,6 +65,8 @@ import {
   statePaths,
 } from "@alien-id/agent-id-core/lib/state.mjs";
 import path from "node:path";
+
+import { acquireVaultLock } from "./lock.mjs";
 
 const VAULT_LOCKED = Symbol("vault-locked");
 
@@ -124,6 +127,20 @@ async function syncDirectory(dirPath) {
   }
 }
 
+async function readExistingVault(stateDir) {
+  const { vaultFile } = statePaths(stateDir);
+  const file = await readVaultFile(vaultFile);
+  if (!file) {
+    const err = new Error(
+      `Vault not found at ${vaultFile}. Run \`agent-id-vault init\` first.`,
+    );
+    err.code = "VAULT_NOT_FOUND";
+    throw err;
+  }
+  validateVaultHeader(file);
+  return file;
+}
+
 export async function vaultFileExists(stateDir) {
   const paths = statePaths(stateDir);
   try {
@@ -149,16 +166,7 @@ export async function openVault({
   ownerApprovalKek = null,
   passkeyPrfSecret = null,
 }) {
-  const paths = statePaths(stateDir);
-  const file = await readVaultFile(paths.vaultFile);
-  if (!file) {
-    const err = new Error(
-      `Vault not found at ${paths.vaultFile}. Run \`agent-id-vault init\` first.`,
-    );
-    err.code = "VAULT_NOT_FOUND";
-    throw err;
-  }
-  validateVaultHeader(file);
+  const file = await readExistingVault(stateDir);
 
   let masterKey = null;
   const errors = [];
@@ -231,17 +239,12 @@ export async function openVault({
 // over the control plane. The bytes were already produced from a vault slot,
 // so a wrong key fails the payload AEAD tag with VAULT_UNLOCK_FAILED.
 export async function openVaultWithMasterKey({ stateDir, masterKey }) {
-  const paths = statePaths(stateDir);
-  const file = await readVaultFile(paths.vaultFile);
-  if (!file) {
-    const err = new Error(
-      `Vault not found at ${paths.vaultFile}. Run \`agent-id-vault init\` first.`,
-    );
-    err.code = "VAULT_NOT_FOUND";
-    throw err;
-  }
-  validateVaultHeader(file);
+  const file = await readExistingVault(stateDir);
+  const payload = payloadUnderKey(file, masterKey);
+  return openedHandle({ stateDir, file, masterKey, payload });
+}
 
+function payloadUnderKey(file, masterKey) {
   // Decrypt the payload FIRST: its AES-GCM tag is what authenticates the key.
   // A wrong out-of-band master key fails here and is a plain unlock failure —
   // not "tampering". Only once the key is proven correct do we check the mode
@@ -255,8 +258,7 @@ export async function openVaultWithMasterKey({ stateDir, masterKey }) {
     throw e;
   }
   verifyModeTag(file, masterKey);
-
-  return openedHandle({ stateDir, file, masterKey, payload });
+  return payload;
 }
 
 // Every open drops the transient records whose window has closed, so no reader
@@ -328,9 +330,48 @@ export async function recoverMasterKeyViaOwnerApproval(stateDir, kek) {
 
 function buildVaultHandle({ stateDir, file, masterKey, payload }) {
   let state = { file, masterKey, payload };
+  let releaseWrite = null;
 
   function assertOpen() {
     if (state === VAULT_LOCKED) throw new Error("Vault is locked");
+  }
+
+  async function beginWrite({ reread = true } = {}) {
+    assertOpen();
+    const release = await acquireVaultLock(stateDir);
+    try {
+      const onDisk = await readExistingVault(stateDir);
+      assertOpen();
+      if (reread) {
+        const fresh = payloadUnderKey(onDisk, state.masterKey);
+        sweepTransient(fresh);
+        wipePayload(state.payload);
+        state.file = onDisk;
+        state.payload = fresh;
+      } else if (JSON.stringify(onDisk.payload) !== JSON.stringify(state.file.payload)) {
+        const err = new Error("The vault was changed by another process — nothing was written.");
+        err.code = "VAULT_CHANGED";
+        throw err;
+      }
+    } catch (err) {
+      release();
+      throw err;
+    }
+    releaseWrite = release;
+  }
+
+  function endWrite() {
+    releaseWrite?.();
+    releaseWrite = null;
+  }
+
+  async function write() {
+    assertOpen();
+    const { vaultFile } = statePaths(stateDir);
+    const sealed = encryptPayload(state.masterKey, serializePayload(state.payload));
+    const next = { ...state.file, payload: sealed };
+    await writeVaultFile(vaultFile, next);
+    if (state !== VAULT_LOCKED) state.file = next;
   }
 
   return {
@@ -438,13 +479,23 @@ function buildVaultHandle({ stateDir, file, masterKey, payload }) {
       state.file.slots = state.file.slots.filter((s) => s.id !== id);
       return before !== state.file.slots.length;
     },
-    async save() {
+    rename(name, to) {
       assertOpen();
-      const paths = statePaths(stateDir);
-      state.file.payload = encryptPayload(state.masterKey, serializePayload(state.payload));
-      await writeVaultFile(paths.vaultFile, state.file);
+      return renameCredential(state.payload, name, to);
+    },
+    beginWrite,
+    endWrite,
+    async save() {
+      if (releaseWrite) return write();
+      await beginWrite({ reread: false });
+      try {
+        await write();
+      } finally {
+        endWrite();
+      }
     },
     lock() {
+      endWrite();
       if (state !== VAULT_LOCKED) {
         state.masterKey.fill(0);
         // Drop the decrypted credential secrets too, not just the master key —
@@ -463,6 +514,13 @@ function buildVaultHandle({ stateDir, file, masterKey, payload }) {
 
 // ─── Init ───────────────────────────────────────────────────────────────────────
 
+async function refuseExistingVault(vaultFile) {
+  if (!(await readVaultFile(vaultFile))) return;
+  const err = new Error(`Vault already exists at ${vaultFile}`);
+  err.code = "VAULT_EXISTS";
+  throw err;
+}
+
 export async function initVault({
   stateDir,
   passphrase = null,
@@ -472,12 +530,7 @@ export async function initVault({
   dev = false,
 }) {
   const paths = statePaths(stateDir);
-  const existing = await readVaultFile(paths.vaultFile);
-  if (existing) {
-    const err = new Error(`Vault already exists at ${paths.vaultFile}`);
-    err.code = "VAULT_EXISTS";
-    throw err;
-  }
+  await refuseExistingVault(paths.vaultFile);
 
   // `mode` governs whether a PASSPHRASE is allowed: providing a passphrase (or
   // --dev) selects dev mode, otherwise user mode. Passkey + agent-key slots are
@@ -514,7 +567,13 @@ export async function initVault({
     payloadPlaintext: serializePayload(emptyPayload()),
     mode,
   });
-  await writeVaultFile(paths.vaultFile, file);
+  const release = await acquireVaultLock(stateDir);
+  try {
+    await refuseExistingVault(paths.vaultFile);
+    await writeVaultFile(paths.vaultFile, file);
+  } finally {
+    release();
+  }
   return { path: paths.vaultFile, slots: file.slots.length, version: VAULT_VERSION, mode };
 }
 
@@ -529,21 +588,22 @@ export async function exportVault({ stateDir, outPath }) {
 
 export async function importVault({ stateDir, inPath, overwrite = false }) {
   const paths = statePaths(stateDir);
-  if (!overwrite) {
-    const existing = await readVaultFile(paths.vaultFile);
-    if (existing) {
+  const data = await fs.readFile(inPath, "utf8");
+  // Parse to validate it's a real vault file before clobbering anything.
+  const parsed = JSON.parse(data);
+  validateVaultHeader(parsed);
+  const release = await acquireVaultLock(stateDir);
+  try {
+    if (!overwrite && (await readVaultFile(paths.vaultFile))) {
       const err = new Error(
         `Vault already exists at ${paths.vaultFile}. Use --overwrite to replace.`,
       );
       err.code = "VAULT_EXISTS";
       throw err;
     }
+    await writeVaultFile(paths.vaultFile, parsed);
+  } finally {
+    release();
   }
-  const data = await fs.readFile(inPath, "utf8");
-  // Parse to validate it's a real vault file before clobbering anything.
-  const parsed = JSON.parse(data);
-  validateVaultHeader(parsed);
-  await fs.writeFile(paths.vaultFile, data, { encoding: "utf8", mode: 0o600 });
-  await setPrivateFilePermissions(paths.vaultFile);
   return paths.vaultFile;
 }

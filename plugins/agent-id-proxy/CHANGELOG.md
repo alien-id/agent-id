@@ -7,6 +7,20 @@ publishes it and cannot generate this file. Notable changes are recorded here by
 
 ### Minor Changes
 
+- `reload` waits for the OAuth refreshes in flight (up to 25 s), writes every rotated
+  refresh token, also one an earlier write failed on, and reports what is left in
+  `unpersisted` and `inFlight`. A second `reload` started during the first answers for
+  itself. Its default `--timeout` is now 40000 ms.
+
+  A rotated refresh token goes to the record that held the token it replaced, so a
+  credential renamed during its refresh keeps it, and one re-authorized meanwhile is not
+  overwritten. A request looked up before its credential was removed or renamed starts no
+  refresh any more: it is answered `credential_not_found`.
+
+  The proxy writes `vault.enc` under the vault lock. A token request takes at most 30 s.
+  `close()`, and with it SIGTERM, finishes the refreshes in flight and writes their tokens
+  before the vault is wiped; `stop` now waits up to 50000 ms by default.
+
 - Opt-in data-plane authentication: `--auth-token-file <path>` makes the proxy
   require `X-Agent-Id-Proxy-Token` (constant-time compared) on every data-plane
   request and CONNECT, refused with 401 before any vault access. The token file
