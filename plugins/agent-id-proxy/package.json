@@ -18,7 +18,7 @@
   "author": "Alien Org <support@alien.org>",
   "license": "MIT",
   "dependencies": {
-    "@alien-id/agent-id-core": "^7.8.0",
-    "@alien-id/agent-id-vault": "^7.15.0"
+    "@alien-id/agent-id-core": "^7.8.1",
+    "@alien-id/agent-id-vault": "^7.16.0"
   }
 }

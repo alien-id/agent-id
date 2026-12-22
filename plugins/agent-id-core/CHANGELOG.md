@@ -1,5 +1,11 @@
 # @alien-id/agent-id-core
 
+## 7.8.1
+
+### Patch Changes
+
+- [#190](https://github.com/alien-id/agent-id/pull/190) [`2bfdbef`](https://github.com/alien-id/agent-id/commit/2bfdbef360dff1e7c33dccecdf4fa33ded156b91) Thanks [@stelchankad](https://github.com/stelchankad)! - `add --type login --form --username <id>`: the card's username box starts with that identifier, and the human keeps it or types another. The loopback form shows a non-secret text field's `default` as its starting value, and the terminal prompt shows it in brackets and takes it on an empty answer.
+
 ## 7.8.0
 
 ### Minor Changes

@@ -1,5 +1,35 @@
 # @alien-id/agent-id-vault
 
+## 7.16.0
+
+### Minor Changes
+
+- [#188](https://github.com/alien-id/agent-id/pull/188) [`561c2fc`](https://github.com/alien-id/agent-id/commit/561c2fcdfac71b4bf7904468b7b26d3aeed7da7e) Thanks [@sbelan-eti](https://github.com/sbelan-eti)! - A card can be stored for its security code alone. `add --type card --form --code-only NNNN`
+  raises a form with one box and stores the code with the card's last four digits, for a
+  website that keeps the card and asks only for its code. `list` marks such a record
+  `codeOnly`, and `card-fields` reports the security code as the one field it can fill.
+  `add --type card --form --complete NNNN` raises the whole card form for that record with
+  the code box optional: the saved code stays in the vault and is kept when the number typed
+  ends in the same four digits, and a number ending otherwise needs its own code.
+
+- [#190](https://github.com/alien-id/agent-id/pull/190) [`2bfdbef`](https://github.com/alien-id/agent-id/commit/2bfdbef360dff1e7c33dccecdf4fa33ded156b91) Thanks [@stelchankad](https://github.com/stelchankad)! - `add --type login --form --username <id>`: the card's username box starts with that identifier, and the human keeps it or types another. The loopback form shows a non-secret text field's `default` as its starting value, and the terminal prompt shows it in brackets and takes it on an empty answer.
+
+- [#191](https://github.com/alien-id/agent-id/pull/191) [`49b0810`](https://github.com/alien-id/agent-id/commit/49b0810ffa5c42e8f34edd35e3d28abcefc049e6) Thanks [@truehazker-eti](https://github.com/truehazker-eti)! - Every write to `vault.enc` holds a lock: the CLI's writing commands, `import`, `rekey` and the
+  proxy. The file is re-read under it, so two writers no longer undo each other. The lock file
+  `vault.enc.lock` names its holder by pid and start time and is taken over when that process is
+  gone; a writer waits up to 10 s for a live one and then answers `VAULT_BUSY`, with nothing changed.
+  A handle takes it with `beginWrite()` and gives it back with `endWrite()` or `lock()`. A `save()`
+  without it takes the lock for the save alone and fails with `VAULT_CHANGED` when the file was
+  written since the handle read it.
+
+  New command `rename --name X --to Y`: the record keeps everything but its name and its `updatedAt`.
+  It refuses a name that is taken and a credential that is not there.
+
+### Patch Changes
+
+- Updated dependencies [[`2bfdbef`](https://github.com/alien-id/agent-id/commit/2bfdbef360dff1e7c33dccecdf4fa33ded156b91)]:
+  - @alien-id/agent-id-core@7.8.1
+
 ## 7.15.0
 
 ### Minor Changes
