@@ -21,7 +21,6 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { createECDH, createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import fsp from "node:fs/promises";
 import { URL } from "node:url";
 
 import { rewriteHeaders, rewriteUrl, StubError } from "./stub.mjs";
@@ -50,7 +49,7 @@ import {
 import { effectiveAccess, evaluateAccess } from "@alien-id/agent-id-vault/lib/access.mjs";
 import { unsealFromPublicKey } from "@alien-id/agent-id-vault/lib/format.mjs";
 import { fingerprintOfCertPem, generateControlCert } from "./control-tls.mjs";
-import { appendJsonl, statePaths } from "@alien-id/agent-id-core/lib/state.mjs";
+import { appendJsonl } from "@alien-id/agent-id-core/lib/state.mjs";
 
 export { PROXY_AUTH_HEADER };
 
@@ -137,6 +136,9 @@ const IDLE_TICK_MS = 60 * 1000;
 // Coalescing window for rejected-request logging (see logAuthFailure).
 const AUTH_FAIL_LOG_WINDOW_MS = 60 * 1000;
 
+const RELOAD_DRAIN_MS = 25 * 1000;
+const CLOSE_DRAIN_MS = 40 * 1000;
+
 export function createProxy({
   vault = null,
   logPath,
@@ -183,6 +185,8 @@ export function createProxy({
   // own before forcing sockets and upstream requests closed. Overridable so
   // tests don't pay the default in wall time.
   closeGraceMs = 1000,
+  reloadDrainMs = RELOAD_DRAIN_MS,
+  closeDrainMs = CLOSE_DRAIN_MS,
 }) {
   const controlEnabled = !!control;
   if (controlEnabled && !stateDir) {
@@ -245,10 +249,12 @@ export function createProxy({
     // De-dupe concurrent prompts: a single in-flight unlock, one per (cred,host).
     unlockInFlight: null,
     grantInFlight: new Map(),
-    // oauth2 credentials: cached access tokens (name → {accessToken, expiresAt,
-    // refreshToken}) and one in-flight refresh per credential. Cleared on lock.
+    // oauth2 credentials: cached access tokens (name → {accessToken, expiresAt})
+    // and one in-flight refresh per credential. Cleared on lock.
     oauthTokens: new Map(),
     oauthInFlight: new Map(),
+    refreshes: new Set(),
+    unpersisted: new Set(),
   };
 
   // The per-connector secrets currently in force. Starts as the map the caller
@@ -321,9 +327,7 @@ export function createProxy({
     let tokens = 0;
     let grants = 0;
     for (const [name, entry] of state.oauthTokens) {
-      // A token cached for a credential that is gone is unusable by definition —
-      // including the rotated refresh token the vault refused to store, which
-      // has nothing left to belong to.
+      // A token cached for a credential that is gone is unusable by definition.
       if (!names.has(name) || entry.epoch !== credEpoch(state.vault.get(name))) {
         state.oauthTokens.delete(name);
         tokens += 1;
@@ -354,19 +358,11 @@ export function createProxy({
     state.locked = false;
     state.lockedAt = null;
     state.lockedReason = null;
-    // Only the cached REFRESH tokens belong to the handle being replaced: an
-    // owner who re-authorizes out of band lands a NEW refresh token in
-    // `vault.enc`, and a cached older one would keep winning over it (see
-    // resolveOauth2Bearer) until it expired — invalid_grant, 401, forever.
     // The ACCESS tokens were minted by the authorization server, not read from
     // this vault, so they stay: flushing them made every reopen (each rotation,
     // every credential miss) re-run the token endpoint for every credential.
     for (const [name, entry] of state.oauthTokens) {
-      // A rotated refresh token the vault refused to store lives ONLY here —
-      // dropping it would brick the credential on its next refresh, since the
-      // record on disk still holds the token the server has already retired.
-      if (!entry.refreshTokenUnpersisted) delete entry.refreshToken;
-      if (!accessTokenUsable(entry) && !entry.refreshToken) state.oauthTokens.delete(name);
+      if (!accessTokenUsable(entry)) state.oauthTokens.delete(name);
     }
     // Zero the handle we just replaced instead of leaving a second decrypted
     // copy of the vault in the heap for the life of the process.
@@ -379,6 +375,13 @@ export function createProxy({
     return reconcileCachesWithVault();
   }
 
+  let vaultTurn = Promise.resolve();
+  function inVaultTurn(run) {
+    const turn = vaultTurn.then(run);
+    vaultTurn = turn.catch(() => {});
+    return turn;
+  }
+
   // Self-reopen (agent-key auto-unlock only): a single in-flight reopen shared
   // by every concurrent caller, so a burst of requests hitting a lock/miss at
   // once triggers one `reopenVault()`, not one per request.
@@ -389,7 +392,7 @@ export function createProxy({
   async function tryReopenVault(reason) {
     if (!reopenVault) return false;
     if (!reopenInFlight) {
-      reopenInFlight = (async () => {
+      reopenInFlight = inVaultTurn(async () => {
         try {
           const opened = await reopenVault();
           if (!opened) return false;
@@ -408,7 +411,7 @@ export function createProxy({
         } finally {
           reopenInFlight = null;
         }
-      })();
+      });
     }
     return reopenInFlight;
   }
@@ -423,63 +426,68 @@ export function createProxy({
   // re-evaluate flags. A vault that cannot be unsealed without a human has no
   // `reopenVault`, and such a proxy answers `not_reloadable` rather than
   // pretending.
-  let reloadInFlight = null;
   async function reload({ reason = "manual" } = {}) {
     if (!reopenVault) return { ok: false, error: "not_reloadable" };
-    if (reloadInFlight) return reloadInFlight;
-    reloadInFlight = (async () => {
+    const startedAt = Date.now();
+    const answer = (fields, inFlight = namesOf(state.refreshes)) => ({
+      ...fields,
+      startedAt,
+      unpersisted: namesOf(state.unpersisted),
+      inFlight,
+    });
+    let openError = null;
+    const purgedCounts = await inVaultTurn(async () => {
       let opened = null;
-      let openError = null;
       try {
         opened = await reopenVault();
       } catch (err) {
         openError = (err && (err.code || err.name)) || "vault_reopen_failed";
       }
-      if (!opened) {
-        // The vault that is already serving stays serving: a reload that cannot
-        // read the new state must not degrade into a locked proxy.
-        await logAccess({
-          event: "proxy_reload_failed",
-          reason,
-          error: openError || "vault_reopen_failed",
-        });
-        return { ok: false, error: "vault_reopen_failed" };
-      }
-      const purgedCounts = adoptVault(opened);
-      const purged = { tokens: purgedCounts.tokens, grants: purgedCounts.grants };
-
-      let secretsReloaded = false;
-      if (reloadOauthSecrets) {
-        try {
-          clientSecrets = await reloadOauthSecrets();
-          secretsReloaded = true;
-        } catch {
-          // The reason is never the error text: that text names the secrets
-          // file's path and, for a parse failure, can quote its contents.
-          await logAccess({ event: "proxy_reload_failed", reason, error: "secrets_reload_failed" });
-          return { ok: false, error: "secrets_reload_failed", vaultReloaded: true, purged };
-        }
-      }
-
-      await logAccess({
-        event: "proxy_reloaded",
-        reason,
-        credentials: purgedCounts.credentials,
-        purgedTokens: purged.tokens,
-        purgedGrants: purged.grants,
-        secretsReloaded,
-      });
-      touchActivity();
-      return {
-        ok: true,
-        reloadedAt: Date.now(),
-        purged,
-        credentials: purgedCounts.credentials,
-      };
-    })().finally(() => {
-      reloadInFlight = null;
+      return opened ? adoptVault(opened) : null;
     });
-    return reloadInFlight;
+    if (!purgedCounts) {
+      // The vault that is already serving stays serving: a reload that cannot
+      // read the new state must not degrade into a locked proxy.
+      await logAccess({
+        event: "proxy_reload_failed",
+        reason,
+        error: openError || "vault_reopen_failed",
+      });
+      return answer({ ok: false, error: "vault_reopen_failed" });
+    }
+    const purged = { tokens: purgedCounts.tokens, grants: purgedCounts.grants };
+
+    let secretsReloaded = false;
+    if (reloadOauthSecrets) {
+      try {
+        clientSecrets = await reloadOauthSecrets();
+        secretsReloaded = true;
+      } catch {
+        // The reason is never the error text: that text names the secrets
+        // file's path and, for a parse failure, can quote its contents.
+        await logAccess({ event: "proxy_reload_failed", reason, error: "secrets_reload_failed" });
+        return answer({ ok: false, error: "secrets_reload_failed", vaultReloaded: true, purged });
+      }
+    }
+
+    const inFlight = await settleRefreshes(reloadDrainMs);
+    await persistRotations();
+
+    await logAccess({
+      event: "proxy_reloaded",
+      reason,
+      credentials: purgedCounts.credentials,
+      purgedTokens: purged.tokens,
+      purgedGrants: purged.grants,
+      secretsReloaded,
+      unpersisted: state.unpersisted.size,
+      inFlight: inFlight.length,
+    });
+    touchActivity();
+    return answer(
+      { ok: true, reloadedAt: Date.now(), purged, credentials: purgedCounts.credentials },
+      inFlight,
+    );
   }
 
   // Shared retry for the data-plane lookup helpers: a `credential_not_found`
@@ -498,86 +506,94 @@ export function createProxy({
     }
   }
 
-  // Write a rotated refresh token back to `vault.enc`, reporting whether it
-  // landed. `save()` re-encrypts this process's WHOLE in-memory payload, so
-  // writing from the handle opened at startup would erase everything another
-  // process has added since — including a vault-generated wallet key that
-  // exists nowhere else. So: re-read the vault from disk first and rotate on
-  // that handle, and when it cannot be re-read (no reopen callback, or the
-  // reopen failed) refuse to write at all. Losing a rotated token is
-  // recoverable — it stays in this process's cache and the owner can re-mint —
-  // destroying another writer's credential is not.
-  // `save()` re-encrypts the WHOLE in-memory payload over `vault.enc`, so a
-  // handle that predates another writer's change would erase it. Re-reading
-  // first is the sound fix, but it needs an unlock method we may not have
-  // (passphrase/passkey starts wire no reopen). The fallback is a
-  // compare-and-swap: remember the raw file as we last saw it, and allow a
-  // stale-handle save only while the file is byte-identical — nobody else
-  // wrote, so our snapshot IS current. That keeps a rotated refresh token
-  // persisted for those starts (losing it bricks the credential on the next
-  // restart, since the provider has already retired the one on disk) while
-  // still refusing the one case that can destroy another writer's data.
-  async function readVaultFileText() {
-    if (!stateDir) return null;
+  async function writeVault(mutate) {
+    const reopened = reopenVault ? await reopenVault().catch(() => null) : null;
+    const vault = reopened || state.vault;
+    if (!vault) throw approvalError("vault_locked", 401);
     try {
-      return await fsp.readFile(statePaths(stateDir).vaultFile, "utf8");
-    } catch {
-      return null;
-    }
-  }
-  /// Whether `vault.enc` is still byte-for-byte the envelope THIS handle was
-  /// built from — i.e. nobody else has written since we opened it.
-  ///
-  /// `save()` re-encrypts the whole in-memory payload over the file, so a
-  /// handle that predates another writer's change would erase it. Re-reading
-  /// first is the sound fix, but it needs an unlock method a passphrase/passkey
-  /// start does not have. This is the fallback: allow such a save only while
-  /// the comparison holds. The baseline is the handle's OWN envelope (`raw()`),
-  /// not a snapshot taken later — a snapshot could already include the other
-  /// writer's change and would wave the erasure through. Serialization matches
-  /// the vault's writer exactly (`JSON.stringify(file, null, 2)` + newline);
-  /// any drift there makes this read "changed" and fails closed.
-  async function vaultFileMatchesHandle() {
-    const onDisk = await readVaultFileText();
-    if (onDisk === null || !state.vault) return false;
-    try {
-      return onDisk === JSON.stringify(state.vault.raw(), null, 2) + "\n";
-    } catch {
-      return false;
+      await vault.beginWrite({ reread: !!reopened });
+      if (mutate(vault)) await vault.save();
+      if (reopened && !state.locked) adoptVault(reopened);
+    } finally {
+      vault.endWrite();
+      if (vault !== state.vault) vault.lock();
     }
   }
 
-  async function persistRotatedRefreshToken(name, refreshToken) {
-    if (!(await tryReopenVault("oauth_rotate")) && !(await vaultFileMatchesHandle())) {
-      logAccess({
-        event: "oauth_rotate_persist_skipped",
-        credential: name,
-        reason: "vault_changed_and_not_rereadable",
-      }).catch(() => {});
-      return false;
-    }
-    try {
-      const live = state.vault?.get(name);
-      if (!live) {
+  function rotates(rotation, record) {
+    return (
+      record?.type === "oauth2" &&
+      record.tokenEndpoint === rotation.tokenEndpoint &&
+      record.clientId === rotation.clientId &&
+      rotation.replaces.includes(record.refreshToken)
+    );
+  }
+
+  function recordOfRotation(vault, rotation) {
+    const names = [rotation.name, ...vault.list().map((m) => m.name)];
+    return names.map((name) => vault.get(name)).find((rec) => rotates(rotation, rec)) || null;
+  }
+
+  async function persistRotations() {
+    if (state.unpersisted.size === 0) return;
+    await inVaultTurn(async () => {
+      const rotations = [...state.unpersisted];
+      if (rotations.length === 0) return;
+      const homeless = [];
+      const written = [];
+      try {
+        await writeVault((vault) => {
+          for (const rotation of rotations) {
+            const record = recordOfRotation(vault, rotation);
+            if (!record) {
+              homeless.push(rotation);
+              continue;
+            }
+            written.push({ record, previous: record.refreshToken });
+            record.refreshToken = rotation.refreshToken;
+          }
+          return written.length > 0;
+        });
+      } catch (err) {
+        for (const { record, previous } of written) record.refreshToken = previous;
+        const changed = err && err.code === "VAULT_CHANGED";
+        for (const { name } of rotations) {
+          logAccess({
+            event: changed ? "oauth_rotate_persist_skipped" : "oauth_rotate_persist_failed",
+            credential: name,
+            reason: changed
+              ? "vault_changed_and_not_rereadable"
+              : (err && err.code) || "save_failed",
+            ...(changed ? {} : { message: (err && err.message) || null }),
+          }).catch(() => {});
+        }
+        return;
+      }
+      for (const rotation of rotations) state.unpersisted.delete(rotation);
+      for (const { name } of homeless) {
         logAccess({
           event: "oauth_rotate_persist_skipped",
           credential: name,
           reason: "credential_not_in_reread_vault",
         }).catch(() => {});
-        return false;
       }
-      live.refreshToken = refreshToken;
-      await state.vault.save();
-      return true;
-    } catch (err) {
-      logAccess({
-        event: "oauth_rotate_persist_failed",
-        credential: name,
-        reason: (err && err.code) || "save_failed",
-        message: (err && err.message) || null,
-      }).catch(() => {});
-      return false;
-    }
+    });
+  }
+
+  function namesOf(entries) {
+    return [...new Set([...entries].map((entry) => entry.name))];
+  }
+
+  async function settleRefreshes(timeoutMs) {
+    const pending = [...state.refreshes];
+    if (pending.length === 0) return [];
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    await Promise.race([Promise.allSettled(pending.map((r) => r.done)), late]);
+    clearTimeout(timer);
+    return namesOf(pending.filter((r) => state.refreshes.has(r)));
   }
 
   // ── Unlock-on-demand (control plane) ──────────────────────────────────────
@@ -649,6 +665,15 @@ export function createProxy({
   // from the stored refresh token when the cached one is missing or near expiry.
   // Concurrent requests for the same credential share one in-flight refresh.
   async function resolveOauth2Bearer(cred) {
+    const current = state.vault?.get(cred.name);
+    if (!current || credEpoch(current) !== credEpoch(cred)) {
+      if (!state.vault) throw approvalError("vault_locked", 401);
+      const gone = new Error(`Credential not found: ${cred.name}`);
+      gone.code = "credential_not_found";
+      gone.status = 400;
+      throw gone;
+    }
+    cred = { ...current };
     let cached = state.oauthTokens.get(cred.name);
     // The record this cache entry was minted from is not the record in force
     // any more — its tokens belong to a credential that no longer exists.
@@ -668,7 +693,6 @@ export function createProxy({
       state.oauthTokens.set(cred.name, {
         accessToken: cred.accessToken,
         expiresAt: cred.accessTokenExpiresAt,
-        refreshToken: cred.refreshToken,
         epoch: credEpoch(cred),
       });
       return cred.accessToken;
@@ -676,9 +700,11 @@ export function createProxy({
 
     let inFlight = state.oauthInFlight.get(cred.name);
     if (!inFlight) {
+      const refresh = { name: cred.name };
       inFlight = (async () => {
         const startEpoch = credEpoch(cred);
-        const refreshToken = cached?.refreshToken || cred.refreshToken;
+        const held = [...state.unpersisted].find((r) => rotates(r, cred));
+        const refreshToken = held?.refreshToken || cred.refreshToken;
         // The cred's own secret wins (personal/standalone use); a
         // platform-managed cred carries none and resolves via the host's
         // per-connector config. Hard boundary: user secrets in the vault,
@@ -716,21 +742,22 @@ export function createProxy({
         const entry = {
           accessToken: res.accessToken,
           expiresAt: now() + res.expiresInSec * 1000,
-          refreshToken: res.refreshToken || refreshToken,
-          refreshTokenUnpersisted: false,
           epoch: startEpoch,
         };
 
         // Persist a rotated refresh token so it survives proxy restart /
         // re-unlock. Runs BEFORE the cache write: the persist may swap in a
-        // re-read vault handle, which prunes the token cache. When the write
-        // was refused, the cache is the only place this token exists — mark it
-        // so a later reopen keeps it (adoptVault).
+        // re-read vault handle, which prunes the token cache.
         if (res.refreshToken && res.refreshToken !== cred.refreshToken) {
-          entry.refreshTokenUnpersisted = !(await persistRotatedRefreshToken(
-            cred.name,
-            res.refreshToken,
-          ));
+          if (held) state.unpersisted.delete(held);
+          state.unpersisted.add({
+            name: cred.name,
+            tokenEndpoint: cred.tokenEndpoint,
+            clientId: cred.clientId,
+            replaces: [...(held?.replaces || []), cred.refreshToken, refreshToken],
+            refreshToken: res.refreshToken,
+          });
+          await persistRotations();
         }
         // The credential may have been deleted or rewritten while this exchange
         // was on the wire (a reload, or another process's write). Caching the
@@ -749,7 +776,12 @@ export function createProxy({
           }).catch(() => {});
         }
         return entry.accessToken;
-      })().finally(() => state.oauthInFlight.delete(cred.name));
+      })().finally(() => {
+        state.refreshes.delete(refresh);
+        if (state.oauthInFlight.get(cred.name) === inFlight) state.oauthInFlight.delete(cred.name);
+      });
+      refresh.done = inFlight;
+      state.refreshes.add(refresh);
       state.oauthInFlight.set(cred.name, inFlight);
     }
     return inFlight;
@@ -827,22 +859,21 @@ export function createProxy({
     if (state.locked || !state.vault) {
       return { ok: false, error: "vault_locked", status: 409 };
     }
-    // Pairing writes `vault.enc`, and `save()` re-encrypts this process's whole
-    // in-memory payload — see persistRotatedRefreshToken. Prefer a freshly
-    // re-read handle; failing that, the compare-and-swap lets the write through
-    // only while nobody else has touched the file, so a pairing still works on
-    // a passphrase/passkey start without risking another writer's data.
-    if (!(await tryReopenVault("pairing")) && !(await vaultFileMatchesHandle())) {
+    let slot;
+    try {
+      await inVaultTurn(() =>
+        writeVault((vault) => {
+          slot = vault.addMobileSlot(pub, body.deviceId || null);
+          return true;
+        }),
+      );
+    } catch (err) {
+      if (err?.code !== "VAULT_CHANGED") throw err;
       logAccess({ event: "mobile_register_refused", reason: "vault_changed_and_not_rereadable" }).catch(
         () => {},
       );
       return { ok: false, error: "vault_reread_unavailable", status: 409 };
     }
-    if (state.locked || !state.vault) {
-      return { ok: false, error: "vault_locked", status: 409 };
-    }
-    const slot = state.vault.addMobileSlot(pub, body.deviceId || null);
-    await state.vault.save();
     logAccess({ event: "mobile_registered", slotId: slot.id, deviceId: body.deviceId || null }).catch(
       () => {},
     );
@@ -1161,6 +1192,7 @@ export function createProxy({
     let injectCred = cred;
     if (cred.type === "oauth2") {
       const accessToken = await resolveOauth2Bearer(cred);
+      if (res.destroyed) return;
       injectCred = { ...cred, type: "bearer", value: accessToken };
     }
 
@@ -1694,20 +1726,24 @@ export function createProxy({
       if (registry) registry.cancelAll("proxy_shutdown");
       const owed = takeSuppressedAuthFailures();
       if (owed > 0) await logAccess({ event: "auth_failed_suppressed", suppressed: owed });
-      doLock("proxy_shutdown");
       if (controlServer) await controlServer.close();
       // `server.close()`'s callback only fires once every accepted socket has
       // closed and every in-flight upstream request has finished — one slow
       // upstream or one idle keep-alive client would otherwise hold this open
       // indefinitely. Give it `closeGraceMs` to finish on its own, then force
-      // both closed; `closed` still resolves once the forced sockets actually
-      // report shut.
+      // both closed, and give the forced sockets as long to report shut.
       const closed = new Promise((resolve) => server.close(() => resolve()));
-      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, closeGraceMs))]);
+      const closedInTime = () =>
+        Promise.race([closed, new Promise((resolve) => setTimeout(resolve, closeGraceMs))]);
+      await closedInTime();
       for (const r of upstreamReqs) r.destroy(new Error("proxy_shutdown"));
       for (const s of sockets) s.destroy();
       server.closeAllConnections?.();
-      await closed;
+      await settleRefreshes(closeDrainMs);
+      await persistRotations();
+      state.unpersisted.clear();
+      doLock("proxy_shutdown");
+      await closedInTime();
       // The log is written fire-and-forget everywhere else; a closed proxy owes
       // the caller a settled log (nothing still writing into a state dir that
       // is about to go).
