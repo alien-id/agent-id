@@ -45,7 +45,7 @@
     {
       "name": "agent-id-proxy",
       "description": "Local credential-injecting HTTP proxy. Agent calls http://<proxy>/<credname>/<upstream-host>/<path>; proxy materializes the credential by type, validates the host allowlist, and forwards over real HTTPS. Universal across services without TLS interception.",
-      "version": "7.1.0",
+      "version": "7.2.0",
       "source": "./plugins/agent-id-proxy",
       "category": "identity",
       "keywords": [
